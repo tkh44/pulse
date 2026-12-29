@@ -62,3 +62,38 @@ These [six-client measurements](../bench/six/comparison.json) compare the initia
 | fast-json-stringify | 4,721 → 4,879 | 26 → 13 | 4,419 → 5,055 |
 
 Unchanged requests improved across all three projects. Edited and first-run times varied. The final fast-json-stringify candidate trial overlapped other validation work and remains in the data. Some six-client requests split across multiple batches. The measurements include that scheduling cost. Use more trials on an idle machine before drawing conclusions about cold or edited runs.
+
+## Shadow validation
+
+The [shadow integration tests](../test/shadow.test.cjs) deliberately omit a fixture from the scope to reproduce a stale pass. They verify that Pulse reports the disagreement, reruns quarantined files in every worktree and detects changed case names even if the test still passes. They also cover a moving checkout, queue overflow, preemption, cancellation and simultaneous clients sharing a result. GitHub Actions runs the [worker and case comparison tests](../test/shadow-runtime.test.cjs) without needing a Blood toolchain.
+
+Run the following after building the current binary. The stress harness waits for samples before mutating the next round. It checks the shadow counters against the number of reused files. The independent Node comparison still runs on every file.
+
+```sh
+npm run stress -- --shadow-rate 1 --json local/all-samples.json
+npm run soak -- --shadow-rate 0.02 --json local/sampled.json
+```
+
+| Node 26.15.1, seed 2026 | File verdicts | Reused | Fresh shadow matches | Disagreements |
+| --- | ---: | ---: | ---: | ---: |
+| 6 clients, 12 rounds, 100% | 718 | 582 | 582 | 0 |
+| 24 clients, 64 rounds, 2% | 14,932 | 10,461 | 211 | 0 |
+
+Neither run dropped a sample or recorded an inconclusive check. The workload with 100% sampling spent 22.91 seconds on background work. The 2% run spent 6.54 seconds. These are different workloads. Sampling controls extra work and cannot establish that every returned pass was correct.
+
+### Six GraphQL.js worktrees
+
+Prepare the [benchmark worktrees and Node references](../bench/six/README.md#reproduce-the-public-runs). The benchmark allows 1,024 outstanding samples and waits for the queue between phases, after recording foreground latency. Reports named `*-shadow.json` contain per-phase drain latency and cumulative counters.
+
+```sh
+PULSE_BENCH_REPEATS=5 node bench/six/clients.cjs graphql shadow-off
+PULSE_BENCH_REPEATS=5 PULSE_BENCH_SHADOW_RATE=0.02 node bench/six/clients.cjs graphql shadow-final
+```
+
+| Phase | Sampling off | 2% sampling | Additional wait to drain |
+| --- | ---: | ---: | ---: |
+| Cold | 7,463 ms | 7,321 ms | 803 ms |
+| Unchanged, median of five | 26 ms | 29 ms | 1,908 ms |
+| Six edits | 5,686 ms | 5,703 ms | 704 ms |
+
+The five unchanged client times were 30, 28, 26, 26 and 25 ms with sampling disabled and 30, 29, 29, 28 and 28 ms with it enabled. The shadow worker spent 10.74 seconds checking 124 of 6,424 eligible results across the seven phases. All 124 matched. All foreground reports matched the recorded Node case identities, counts and skips. The two sessions ran sequentially on one machine, so small timing differences can reflect host load. Normal clients can keep working without waiting for the background queue.

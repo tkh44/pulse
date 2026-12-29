@@ -8,7 +8,7 @@ Six agents can change six different files and still spend most of their time run
 
 The first milestone is one machine, one worker budget and a result each agent can verify. Pulse discovers tests, follows their dependencies and runs matching jobs once when you opt into reuse. Every agent gets a report showing which checks ran, which results came from another checkout and how to force a clean run.
 
-Run `pulse run --explain` to see which inputs changed or which checkout supplied a pass. The dashboard lets you filter executed jobs by the change that triggered them. Our next goal is to measure how often reuse agrees with independent runs as agents edit files concurrently. [See how we test this.](docs/testing.md)
+Run `pulse run --explain` to see which inputs changed or which checkout supplied a pass. The dashboard lets you filter executed jobs by the change that triggered them. [Shadow validation](#shadow-validation) can independently rerun a sample of reused tests in the background and disable reuse when a result disagrees.
 
 [Try the demo](#try-the-demo) · [Configure your project](#configure-your-project) · [Read the benchmarks](bench/six/README.md) · [MIT license](LICENSE)
 
@@ -87,6 +87,22 @@ pulse status
 Open [the local dashboard](http://127.0.0.1:4788/) to inspect the last 16 batches. Select a batch and filter the slowest jobs by file, worktree or reason. The dashboard timer measures service activity. Benchmark times include the client round trip.
 
 ![Executed jobs in GraphQL.js sorted by duration, with the changed dependency, checkout, input count and result for each file](docs/jobs.png)
+
+## Shadow validation
+
+Add a top-level `"shadow": { "rate": 0.02, "maxPending": 64 }` to the example configuration to sample about 2% of eligible reused tests. Start a new session with that configuration. Only enable this for tests that can be safely repeated and interrupted. It is off by default.
+
+```sh
+pulse run --explain
+pulse shadow
+pulse shadow --wait --json
+```
+
+Pulse returns the original result immediately. During idle time it checks sampled passes in fresh Node processes in the receiving worktree. A failure or changed test identity disables reuse for that test across the session. **A mismatch can be discovered after an agent has already received a pass.** Keep independent release checks in place.
+
+![Pulse dashboard showing 124 fresh matches across 6,424 eligible GraphQL.js results](docs/shadow.png)
+
+Six GraphQL.js clients finished unchanged runs in a median **29 ms** with 2% sampling and **26 ms** with it disabled. The 124 background checks took 10.74 seconds of additional work across seven batches. [Read the measurements](docs/testing.md#shadow-validation) and [configure sampling and quarantine](docs/configuration.md#shadow-validation).
 
 ## What an agent can rely on
 

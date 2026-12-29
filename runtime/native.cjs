@@ -27,14 +27,19 @@ function parse(tap) {
   assert.equal(omitted.length, skipped, 'TAP skipped count');
   return { tests, skipped, cases, omitted };
 }
-async function native(job, cfg) {
+async function native(job, cfg, signal) {
   const { root, t } = job;
   const audit = t.kind === 'command';
   const args = audit ? [t.entry, ...(t.args || [])] : ['--test-reporter=tap', '--', t.entry];
   try {
+    // The parent may itself be running under node --test. Its child protocol
+    // would override the TAP reporter in the new process.
+    const env = { ...process.env, PWD: root };
+    delete env.NODE_TEST_CONTEXT;
     const { stdout } = await exec(process.execPath, args, {
       cwd: root,
-      env: { ...process.env, PWD: root },
+      signal,
+      env,
       timeout: cfg.timeoutMs ?? 120000,
       maxBuffer: 32 << 20,
       killSignal: 'SIGKILL',
@@ -49,6 +54,11 @@ async function native(job, cfg) {
       at = Math.max(0, stdout.indexOf('not ok'));
     return {
       ok: false,
+      interrupted: !!(
+        error.killed ||
+        error.signal ||
+        (typeof error.code === 'string' && error.code !== 'ERR_ASSERTION')
+      ),
       mode: 'process',
       detail: [
         String(error).slice(0, 400),

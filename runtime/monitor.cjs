@@ -7,6 +7,24 @@ function monitor({ port, replay }) {
   const history = [];
   let current;
   function event(e, archived = false) {
+    // Background events can arrive after a newer batch has completed.
+    // Keep them out of the foreground timeline and omit absolute paths.
+    if (e.event.startsWith('shadow-')) {
+      if (!current || current.archived !== archived) return;
+      const { lastMismatch, ...stats } = e.shadow;
+      current.shadow = stats;
+      if (e.event === 'shadow-reset') delete current.lastCheck;
+      if (e.event === 'shadow-end' && e.outcome !== 'deferred') {
+        current.lastCheck = {
+          name: e.name,
+          root: path.basename(e.root),
+          ms: e.ms,
+          outcome: e.outcome,
+          reason: e.reason,
+        };
+      }
+      return;
+    }
     if (!current || current.batch !== e.batch || current.archived !== archived) {
       current = { batch: e.batch, start: e.time, archived, roots: [], jobs: [], state: 'Planning' };
       history.unshift(current);

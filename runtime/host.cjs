@@ -17,6 +17,8 @@ assert(Number.isInteger(maxWorkers) && maxWorkers >= slots && maxWorkers <= 64);
 const tasks = cfg.tasks ?? {};
 const graph = cfg.suite ? require('./graph.cjs').createGraph(cfg.suite) : null;
 const { native } = require('./native.cjs');
+const audit = cfg.shadow == null ? null : require('./shadow.cjs');
+let shadow = audit?.createShadow(cfg, emit);
 assert(Object.keys(tasks).length || graph);
 const monitor = cfg.monitor ? require('./monitor.cjs').monitor(cfg.monitor) : null;
 let sequence = 0;
@@ -387,6 +389,7 @@ async function execute(msg) {
       }
       const ms = duration(start);
       if (result.ok) history.set(j.name, ms);
+      if (shadow && j.t.kind === 'native' && j.key && result.ok) result.proof = audit.proof(result);
       emit('end', {
         root: j.root,
         name: j.name,
@@ -426,15 +429,17 @@ async function execute(msg) {
       return { code: 2, message: 'Inputs changed during validation. Results discarded, retry.' };
     }
   }
+  shadow?.offer(batches, rows, msg.proofs, sequence);
   emit('complete', {
     clients: batches.length,
     failures: [...rows.values()].filter((r) => !r.ok).length,
   });
-  return { rows: pending.map((j) => rows.get(j)) };
+  return { rows: pending.map((j) => rows.get(j)), shadow: shadow?.status() };
 }
 function explain(job, msg) {
   if (msg.fresh) return 'fresh execution requested';
   if (msg.rerun) return 'rerun requested';
+  if (job.quarantined) return 'shadow mismatch, reuse quarantined';
   if (job.unresolved) return 'unresolved local import, result reuse disabled';
   if (job.isolated) return 'isolated check, no reuse across batches';
   if (!job.key) return 'reuse disabled';
@@ -454,8 +459,28 @@ function explain(job, msg) {
   return 'no matching successful result';
 }
 async function dispatch(msg) {
+  const stats = shadow?.status();
+  const summary = stats
+    ? 'shadow · ' +
+      stats.matched +
+      ' matched · ' +
+      stats.mismatched +
+      ' mismatched · ' +
+      stats.inconclusive +
+      ' inconclusive · ' +
+      (stats.pending + stats.running) +
+      ' outstanding · ' +
+      stats.dropped +
+      ' dropped · ' +
+      stats.backgroundMs +
+      'ms background' +
+      (stats.lastMismatch ? ' · ' + stats.lastMismatch : '')
+    : 'shadow disabled';
+  if (msg.action === 'shadow')
+    return { code: stats ? (stats.mismatched ? 1 : 0) : 2, shadow: stats, message: summary };
   if (msg.action === 'status')
     return {
+      shadow: stats,
       message:
         roots.size +
         ' worktrees · ' +
@@ -466,9 +491,15 @@ async function dispatch(msg) {
         contexts.size +
         ' bundle contexts · ' +
         Object.keys(tasks).join(', ') +
-        (graph ? ' · ' + cfg.suite.patterns.join(', ') : ''),
+        (graph ? ' · ' + cfg.suite.patterns.join(', ') : '') +
+        (stats ? ' · ' + summary : ''),
     };
   if (msg.action === 'clear') {
+    if (shadow) {
+      await shadow.close();
+      shadow = audit.createShadow(cfg, emit);
+      emit('shadow-reset', { shadow: shadow.status() });
+    }
     await reset();
     graph?.clear();
     written.clear();
@@ -476,11 +507,17 @@ async function dispatch(msg) {
     return { message: 'cache and workers cleared' };
   }
   if (msg.action === 'run' || msg.action === 'append') {
-    if (msg.action === 'run') sequence++;
+    if (msg.action === 'run') {
+      shadow?.pause();
+      sequence++;
+    }
     const names = msg.tasks.length ? msg.tasks : (cfg.defaults ?? []);
     emit('scan', { root: msg.root });
     assert(names.length === new Set(names).size, 'empty or duplicate task selection');
-    const jobs = snapshot(msg.root, names).map((job) => ({ ...job, reason: explain(job, msg) }));
+    const jobs = snapshot(msg.root, names).map((job) => {
+      if (shadow?.quarantined(job.name)) job = { ...job, key: '', quarantined: true };
+      return { ...job, reason: explain(job, msg) };
+    });
     assert(jobs.length, 'empty selection');
     emit('plan', {
       root: msg.root,
@@ -517,9 +554,11 @@ async function main() {
         response = { code: 2, message: e.message };
       }
       process.stdout.write(JSON.stringify(response) + '\n');
+      if (!current) shadow?.resume();
     }
   } finally {
     await reset();
+    await shadow?.close();
     monitor?.close();
     if (trace !== null) fs.closeSync(trace);
     fs.rmSync(outputs, { recursive: true, force: true });

@@ -15,6 +15,7 @@ const { values } = parseArgs({
     clients: { type: 'string', default: '6' },
     rounds: { type: 'string', default: '12' },
     seed: { type: 'string', default: '2026' },
+    'shadow-rate': { type: 'string', default: '0' },
     binary: { type: 'string', default: path.resolve(__dirname, '../pulse') },
     json: { type: 'string' },
   },
@@ -25,6 +26,8 @@ const clients = Number(values.clients),
 assert(Number.isInteger(clients) && clients >= 1 && clients <= 24);
 assert(Number.isInteger(rounds) && rounds > 0);
 assert(Number.isSafeInteger(seed));
+const shadowRate = Number(values['shadow-rate']);
+assert(shadowRate >= 0 && shadowRate <= 1);
 let state = seed >>> 0;
 function random(n) {
   state = (Math.imul(1664525, state) + 1013904223) >>> 0;
@@ -151,6 +154,7 @@ async function main() {
       slots: 8,
       suite: { scope: ['src'], patterns: ['src/*.test.cjs'], reuse: true },
     };
+    if (shadowRate) config.shadow = { rate: shadowRate, maxPending: clients * cases.length, seed };
     write(base, 'cfg', JSON.stringify(config));
     daemon = spawn(binary, ['serve', base + '/cfg'], {
       env,
@@ -237,6 +241,18 @@ async function main() {
       report.recoveries += faults.filter((fault, i) => !fault && previousFaults[i]).length;
       previousFaults = faults;
       report.batches.push(batch);
+      if (shadowRate) {
+        // Wait before mutating the next round, never inside the Pulse timing.
+        const response = await run(base, binary, ['shadow', '--wait', '--json']);
+        const { code, shadow } = JSON.parse(response.stdout);
+        report.shadow = shadow;
+        assert(
+          shadow.enabled && code === 0,
+          'shadow disagreement or incomplete run in round ' + round
+        );
+        assert.equal(shadow.eligible, report.reused);
+        assert.equal(shadow.sampled, shadow.matched);
+      }
     }
   } finally {
     if (daemon && daemon.exitCode === null)

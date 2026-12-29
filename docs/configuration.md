@@ -34,6 +34,41 @@ Pulse compares each checkout with its previous scan. When inputs change, the rea
 
 Pulse checks metadata and hashes changed inputs before and after execution. When directory membership, manifests and installation match, a job whose inputs have identical digests can keep its previous graph. `pulse clear` drops these plans along with saved passes.
 
+## Shadow validation
+
+Set `suite.reuse` to `true` and add a top-level `shadow` object. Omit the object to turn background validation off.
+
+```json
+{
+  "shadow": { "rate": 0.02, "maxPending": 64, "seed": 2026 }
+}
+```
+
+Each eligible reused verdict has probability `rate` of being sampled, greater than zero and at most one. The default seed is 2026. A fixed seed repeats sampling decisions for the same sequence of requests and batch boundaries. Order can change with concurrent clients. The queue accepts 1 to 1,024 outstanding samples, including the running one, with a default of 32. When space is limited, Pulse shuffles candidates from the current batch before admitting them.
+
+### What gets checked
+
+Pulse samples cached and shared passes from discovered `node:test` files, including successes shared in the same batch. It excludes isolated files, named tasks, bundles and commands. It runs one sample at a time. An incoming validation interrupts the background process and requeues its sample. Use this feature only with trusted, repeatable tests. A killed test can leave files or subprocesses behind. Under continuous load, samples may be delayed indefinitely.
+
+The service compares test counts, hierarchical case names including duplicates, skip counts and skipped names against a digest of the served pass. It ignores case order and timing. The comparison cannot detect changes in behavior that preserve those observations. The verifier uses a separate graph and a new Node process, but shares the foreground parser and configuration.
+
+- **Matched** means the test passed with the same identities and skips.
+- **Mismatched** means the fresh run failed validation or the identities differed. Pulse warns on the service console and subsequent runs, then quarantines the test by relative name for all roots. Every later request for that file executes it independently.
+- **Inconclusive** covers input changes detected before or after the check, missing checkouts, interruptions by the operating system and timeouts. Inputs that change and revert between scans may escape detection.
+- **Dropped** includes queue overflow, an already outstanding sample for the same checkout and key, and queued samples removed by quarantine.
+
+### Reading the result
+
+`pulse shadow` returns a session snapshot without draining the queue. `pulse shadow --wait` polls until the queue drains or the ten-minute polling deadline passes. New requests can add work. Use `--json` to inspect `shadow` in either report. Status and normal runs also include the counters. `backgroundMs` accumulates wall time spent scanning and executing samples, including preempted attempts. It excludes idle queue time.
+
+| Exit | Meaning for `pulse shadow --wait` |
+| --- | --- |
+| 0 | All sampled checks completed and agreed. Check `matched` because a session with no samples also returns 0. |
+| 1 | A mismatch occurred. Inspect `lastMismatch` and `quarantined`. |
+| 2 | Disabled, incomplete, dropped, timed out or unavailable. |
+
+Run the affected file with `--fresh` in each checkout and check for undeclared inputs or nondeterminism. Fix the cause before using `pulse clear`, which cancels outstanding samples and clears the session cache, counters and quarantine. Restart the daemon to pick up configuration changes. Shutdown cancels remaining work. Trace files include local paths and keys and should stay private.
+
 ## Named tasks
 
 You can configure individual tasks for CommonJS tests and single-output ESM bundles. A configuration can include both a suite and named tasks. Use distinct names.

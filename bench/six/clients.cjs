@@ -9,6 +9,8 @@ const { profile } = require('./profile.cjs');
 const pulse = path.resolve(
   process.env.PULSE_BENCH_BINARY || path.resolve(__dirname, '../../pulse')
 );
+const rate = Number(process.env.PULSE_BENCH_SHADOW_RATE ?? 0);
+if (!(rate >= 0 && rate <= 1)) throw Error('Expected a shadow rate from zero to one');
 const repeats = Number(process.env.PULSE_BENCH_REPEATS ?? 1);
 if (!Number.isInteger(repeats) || repeats < 1 || repeats > 100)
   throw Error('Expected 1–100 repeats');
@@ -20,6 +22,7 @@ async function session(id, round, callback) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pulse-six-'));
   const env = { ...process.env, PULSE_SOCKET: path.join(tmp, 'pulse.sock') };
   const cfg = profile(id, roots, out + '/trace.ndjson');
+  if (rate) cfg.shadow = { rate, maxPending: 1024 };
   fs.writeFileSync(out + '/config.json', JSON.stringify(cfg));
   fs.writeFileSync(out + '/trace.ndjson', '');
   const start = performance.now();
@@ -75,6 +78,19 @@ async function session(id, round, callback) {
         rows.map((r) => r.clients),
         rows.map((r) => (r.modes.process || 0) + (r.modes.cold || 0) + (r.modes.incremental || 0))
       );
+      if (rate) {
+        // Let the agent finish before waiting on background verification.
+        // Keep worktrees stable until every sampled rerun completes.
+        const started = performance.now();
+        const report = JSON.parse((await call(roots[0], 'shadow', '--wait')).stdout);
+        const drainMs = Math.round(performance.now() - started);
+        fs.writeFileSync(
+          path.join(out, name + '-shadow.json'),
+          JSON.stringify({ drainMs, ...report.shadow })
+        );
+        console.log(id, name, 'background drain', drainMs, 'ms', report.message);
+        if (!report.shadow.enabled || report.code) throw Error('shadow verification failed');
+      }
       return record;
     }
     await callback({ roots, batch, call, out });

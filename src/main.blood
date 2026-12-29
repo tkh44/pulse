@@ -7,6 +7,7 @@ Pulse · local validation for agents
        --explain                     show reasons for execution and reuse
        --rerun                       bypass results, allow warm workers
        --fresh                       bypass results and warm workers
+  pulse shadow [--wait] [--json]     inspect background checks and quarantined tests
   pulse status | clear | stop        inspect or control this local session
 Use the checkout root as cwd. Set PULSE_SOCKET to choose a private session.
 """
@@ -17,6 +18,7 @@ priv struct Request {
     root: str = "",
     tasks: Vec<str> = [],
     groups: Vec<Vec<str>> = [],
+    proofs: Vec<Vec<str>> = [],
     fresh: bool = false,
     rerun: bool = false,
 }
@@ -35,6 +37,7 @@ priv struct Row {
     detail: str = "",
     reason: str = "",
     digest: str = "",
+    proof: str = "",
     artifact: str = "",
     cases: Vec<str> = [],
     omitted: Vec<str> = [],
@@ -42,7 +45,25 @@ priv struct Row {
 }
 
 @derive(std.Json)
+priv struct Shadow {
+    enabled: bool = false,
+    eligible: u64 = 0,
+    sampled: u64 = 0,
+    dropped: u64 = 0,
+    pending: u64 = 0,
+    running: u64 = 0,
+    backgroundMs: u64 = 0,
+    preemptions: u64 = 0,
+    matched: u64 = 0,
+    inconclusive: u64 = 0,
+    mismatched: u64 = 0,
+    quarantined: Vec<str> = [],
+    lastMismatch: str = "",
+}
+
+@derive(std.Json)
 priv struct Report {
+    shadow: Shadow = Shadow {},
     code: u8 = 0,
     message: str = "",
     rows: Vec<Row> = [],
@@ -170,6 +191,12 @@ priv fn execute_all(mut host: std.sys.IoChild, mut state: State, fresh: bool, mu
     let count = 0u64
     for batch in batches {
         request.groups.push(batch.todo.clone())
+        // Send the proof of the actual pass returned by this cache hit.
+        for hit in batch.result.rows {
+            if !hit.proof.is_empty() {
+                request.proofs.push([hit.key.clone(), hit.proof.clone()])
+            }
+        }
         count += batch.todo.len()
     }
     let ran = exchange(mut host, request)?
@@ -179,6 +206,7 @@ priv fn execute_all(mut host: std.sys.IoChild, mut state: State, fresh: bool, mu
     let offset = 0u64
     for i in 0..batches.len() {
         record(mut state, mut batches[i], ran, offset)?
+        batches[i].result.shadow = ran.shadow.clone()
         batches[i].result.paired = batches.len() > 1
         batches[i].result.clients = batches.len()
         offset += batches[i].todo.len()
@@ -228,7 +256,7 @@ priv fn single(mut host: std.sys.IoChild, mut state: State, req: Request) -> Rep
         return exchange(mut host, req)?
     }
     if req.action == "stop" { return Report { message: "stopped" } }
-    if req.action == "status" { return exchange(mut host, req)? }
+    if req.action == "status" || req.action == "shadow" { return exchange(mut host, req)? }
     if req.action != "run" { return Report { code: 2, message: "unknown action" } }
     let a = prepare(mut host, state, req)?
     if a.listed.code != 0 { return a.result.clone() }
@@ -329,34 +357,54 @@ priv fn drive() -> u8
     let req = Request { action: args[0].clone(), root: std.sys.Fs.resolve(".")? }
     let json = false
     let explain = false
+    let wait = false
     for i in 1..args.len() {
         let arg = args[i]
         if arg == "--json" { json = true }
+        else if arg == "--wait" && req.action == "shadow" { wait = true }
         else if arg == "--explain" && req.action == "run" { explain = true }
         else if arg == "--fresh" { req.fresh = true }
         else if arg == "--rerun" { req.rerun = true }
         else if arg.starts_with("-") || req.action != "run" { std.sys.Stdio.eprintln(HELP); return 2 }
         else { req.tasks.push(arg.clone()) }
     }
-    let conn = std.sys.Unix.connect(path)?
-    defer std.sys.Net.close_quiet(move conn)
-    std.sys.Net.send(conn, std.json.encode(req))?
-    std.sys.Net.shutdown_write(conn)?
-    let text = receive(conn, 10_000_000)?
-    let rep: Report = std.json.decode(text) catch { _ => fail std.sys.io(.Invalid, "service disconnected") }
-    if json { std.sys.Stdio.write_out(text)?; return rep.code }
-    for row in rep.rows {
-        let mark = if row.ok { "PASS" } else { "FAIL" }
-        let info = if row.tests > 0 { "${row.tests} tests, ${row.skipped} skipped" } else { row.digest.clone() }
-        std.sys.Stdio.write_out("$mark  ${row.name}  ${row.mode}  ${row.ms}ms  $info\n")?
-        if explain {
-            std.sys.Stdio.write_out("      ${row.reason} · ${row.source}\n")?
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    loop {
+        let conn = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move conn)
+        std.sys.Net.send(conn, std.json.encode(req))?
+        std.sys.Net.shutdown_write(conn)?
+        let text = receive(conn, 10_000_000)?
+        let rep: Report = std.json.decode(text) catch { _ => fail std.sys.io(.Invalid, "service disconnected") }
+        if wait && (rep.shadow.pending > 0 || rep.shadow.running > 0) && std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
         }
-        if !row.detail.is_empty() { std.sys.Stdio.eprintln(row.detail) }
+        if wait && rep.code == 0 && (rep.shadow.pending > 0 || rep.shadow.running > 0 || rep.shadow.inconclusive > 0 || rep.shadow.dropped > 0) {
+            rep.code = 2
+            rep.message = "${rep.message} · incomplete verification"
+        }
+        if json {
+            if wait { std.sys.Stdio.write_out("${std.json.encode(rep)}\n")? }
+            else { std.sys.Stdio.write_out(text)? }
+            return rep.code
+        }
+        if req.action == "run" && rep.shadow.mismatched > 0 {
+            std.sys.Stdio.eprintln("Shadow mismatch · ${rep.shadow.lastMismatch} · see pulse shadow")
+        }
+        for row in rep.rows {
+            let mark = if row.ok { "PASS" } else { "FAIL" }
+            let info = if row.tests > 0 { "${row.tests} tests, ${row.skipped} skipped" } else { row.digest.clone() }
+            std.sys.Stdio.write_out("$mark  ${row.name}  ${row.mode}  ${row.ms}ms  $info\n")?
+            if explain {
+                std.sys.Stdio.write_out("      ${row.reason} · ${row.source}\n")?
+            }
+            if !row.detail.is_empty() { std.sys.Stdio.eprintln(row.detail) }
+        }
+        if !rep.message.is_empty() { std.sys.Stdio.eprintln(rep.message) }
+        std.sys.Stdio.eprintln("Pulse · ${rep.elapsed_ms}ms · session ${rep.executions} executed, ${rep.hits} reused, ${rep.entries} cached")
+        return rep.code
     }
-    if !rep.message.is_empty() { std.sys.Stdio.eprintln(rep.message) }
-    std.sys.Stdio.eprintln("Pulse · ${rep.elapsed_ms}ms · session ${rep.executions} executed, ${rep.hits} reused, ${rep.entries} cached")
-    rep.code
 }
 
 pub fn main() -> u8 {

@@ -82,6 +82,26 @@
       font-weight: 550;
       margin-top: 5px;
     }
+    #verification {
+      overflow-wrap: anywhere;
+    }
+    #verification .row {
+      margin-bottom: 12px;
+    }
+    #coverage {
+      font-variant-numeric: tabular-nums;
+      color: #adbfd5;
+    }
+    #verification[data-alert='true'] {
+      border-color: #9f524d;
+    }
+    #verification[data-alert='true'] #coverage,
+    #quarantine {
+      color: #ff958b;
+    }
+    #latestCheck {
+      margin-top: 8px;
+    }
     #chart {
       width: 100%;
       margin: 13px 0 0;
@@ -179,6 +199,15 @@
       <div><label>Executed</label><b id="executed"></b></div>
       <div><label>Reused</label><b id="reused"></b></div>
     </div>
+    <section id="verification" hidden>
+      <div class="row">
+        <h2>Shadow validation</h2>
+        <span id="coverage"></span>
+      </div>
+      <div id="checks"></div>
+      <div id="quarantine" role="alert"></div>
+      <div class="sub" id="latestCheck"></div>
+    </section>
     <section>
       <div class="row">
         <h2>Worker timeline</h2>
@@ -237,6 +266,36 @@
       put('requested', b.requested ?? '—');
       put('executed', b.jobs.length);
       put('reused', b.end && b.state !== 'Discarded' ? b.requested - b.jobs.length : '—');
+      const s = b.shadow;
+      $('verification').hidden = !s;
+      if (s) {
+        $('verification').dataset.alert = String(s.mismatched > 0);
+        put(
+          'coverage',
+          s.sampled + ' sampled from ' + s.eligible + ' eligible results · session total'
+        );
+        put(
+          'checks',
+          [
+            s.matched + ' matched',
+            s.mismatched + ' mismatched',
+            s.inconclusive + ' inconclusive',
+            s.running + ' running',
+            s.pending + ' queued',
+            s.dropped + ' dropped',
+            fmt(s.backgroundMs ?? 0) + ' background',
+          ].join('  ·  ')
+        );
+        put(
+          'quarantine',
+          s.quarantined.length ? 'Reuse disabled · ' + s.quarantined.join(', ') : ''
+        );
+        const check = b.lastCheck;
+        put(
+          'latestCheck',
+          check ? ['Latest', check.root, check.name, check.reason, fmt(check.ms)].join(' · ') : ''
+        );
+      }
       const n = Math.max(1, ...b.jobs.map((j) => j.slot + 1));
       put('lanes', n + (n === 1 ? ' peak concurrent job' : ' peak concurrent jobs'));
       const svg = $('chart'),

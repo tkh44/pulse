@@ -14,4 +14,4 @@ jobs:
         with:
           node-version: '26'
       - run: npm ci --ignore-scripts
-      - run: node --test test/invalidation.test.cjs
+      - run: node --test test/invalidation.test.cjs test/shadow-runtime.test.cjs
