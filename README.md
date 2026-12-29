@@ -8,7 +8,7 @@ Six agents can change six different files and still spend most of their time run
 
 The first milestone is one machine, one worker budget and a result each agent can verify. Pulse discovers tests, follows their dependencies and runs matching jobs once when you opt into reuse. Every agent gets a report showing which checks ran, which results came from another checkout and how to force a clean run.
 
-The next goal is to explain each rerun with the exact file change that caused it. Today the dashboard shows the worktree, input count, timing and result. Dynamic dependencies can still trigger a wider rerun.
+Run `pulse run --explain` to see which inputs changed or which checkout supplied a pass. The dashboard lets you filter executed jobs by the change that triggered them. Our next goal is to measure how often reuse agrees with independent runs as agents edit files concurrently. [See how we test this.](docs/testing.md)
 
 [Try the demo](#try-the-demo) · [Configure your project](#configure-your-project) · [Read the benchmarks](bench/six/README.md) · [MIT license](LICENSE)
 
@@ -78,19 +78,19 @@ In another terminal, run the client from a registered checkout root. Substitute 
 ```sh
 export PATH="/path/to/pulse:$PATH"
 cd /work/app-feature
-pulse run
+pulse run --explain
 pulse run test/parser.test.js --json
 pulse run --fresh
 pulse status
 ```
 
-Open [the local dashboard](http://127.0.0.1:4788/) to inspect the last 16 batches. Select a batch and filter the slowest jobs by file or worktree. The dashboard timer measures service activity. Benchmark times include the client round trip.
+Open [the local dashboard](http://127.0.0.1:4788/) to inspect the last 16 batches. Select a batch and filter the slowest jobs by file, worktree or reason. The dashboard timer measures service activity. Benchmark times include the client round trip.
 
-![Executed jobs in GraphQL.js sorted by duration, with the checkout, input count and result for each file](docs/jobs.png)
+![Executed jobs in GraphQL.js sorted by duration, with the changed dependency, checkout, input count and result for each file](docs/jobs.png)
 
 ## What an agent can rely on
 
-- **A shared pass has an origin.** `pulse run --json` includes each job’s mode, source checkout, input key, duration and test names or artifact digest. `cached` indicates a prior pass from this checkout. `shared` indicates a pass from another checkout.
+- **A shared pass has an origin.** `pulse run --json` includes each job’s mode, reason, source checkout, input key, duration and test names or artifact digest. `cached` indicates a prior pass from this checkout. `shared` indicates a pass from another checkout.
 - **Failures stay local.** If a matching job fails, Pulse runs the other checkout’s copy independently. Failed results never enter the cache. A detected input change during validation discards the batch.
 - **Fresh runs are explicit.** `--rerun` bypasses saved results and allows warm workers. `--fresh` also bypasses warm workers and incremental build contexts. `pulse clear` removes session results, workers and temporary bundles. `pulse stop` ends the service.
 - **The service runs trusted code with your permissions.** It uses a private Unix socket and an optional loopback dashboard. Keep traces private because they contain local paths and input hashes.
@@ -103,11 +103,10 @@ Open [the local dashboard](http://127.0.0.1:4788/) to inspect the last 16 batche
 The [Blood daemon](src/main.blood) accepts up to six overlapping clients per batch and maintains the result cache. The [Node host](runtime/host.cjs) builds the dependency graph and schedules jobs. Mutable workers and build contexts stay bound to their own checkout and task.
 
 ```sh
-blood check
-blood lint
-BLOOD_NO_VERDICT_CACHE=1 blood test
-blood build --release pulse.main -o ./pulse
-npm test
+npm run check
+npm run soak -- --json local/soak.json
 ```
+
+The [testing guide](docs/testing.md) covers fault injection, independent Node comparisons, six-worktree benchmarks and the 24-client stress run.
 
 [MIT](LICENSE)

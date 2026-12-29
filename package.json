@@ -3,7 +3,10 @@
   "private": true,
   "scripts": {
     "test": "node --test test/*.test.cjs",
-    "demo": "node examples/demo.cjs"
+    "demo": "node examples/demo.cjs",
+    "stress": "node bench/stress.cjs",
+    "soak": "node bench/stress.cjs --clients 24 --rounds 64",
+    "check": "blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test && blood build --release pulse.main -o ./pulse && npm test && npm run demo && npm run stress"
   },
   "dependencies": {
     "typescript": "6.0.3"

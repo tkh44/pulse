@@ -32,6 +32,7 @@ function monitor({ port, replay }) {
         slot,
         start: e.time - b.start,
         files: e.files,
+        reason: e.reason,
         broad: e.broad,
       });
     }

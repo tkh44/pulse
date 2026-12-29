@@ -4,6 +4,7 @@ priv const HELP: str = """
 Pulse · local validation for agents
   pulse serve CONFIG                 foreground service for trusted worktrees
   pulse run [NAME ...] [--json]      validate named tasks or the default set
+       --explain                     show reasons for execution and reuse
        --rerun                       bypass results, allow warm workers
        --fresh                       bypass results and warm workers
   pulse status | clear | stop        inspect or control this local session
@@ -32,6 +33,7 @@ priv struct Row {
     tests: u64 = 0,
     skipped: u64 = 0,
     detail: str = "",
+    reason: str = "",
     digest: str = "",
     artifact: str = "",
     cases: Vec<str> = [],
@@ -81,6 +83,7 @@ priv fn plan(request: Request, rows: Vec<Row>, state: State, mut out: Report) ->
                     let hit = saved.clone()
                     hit.mode = if hit.source == request.root { "cached" } else { "shared" }
                     hit.ms = 0
+                    hit.reason = "matching successful result"
                     out.rows.push(move hit)
                     found = true
                     break
@@ -325,9 +328,11 @@ priv fn drive() -> u8
     if args[0] == "serve" && args.len() == 2 { return serve(path, args[1])? }
     let req = Request { action: args[0].clone(), root: std.sys.Fs.resolve(".")? }
     let json = false
+    let explain = false
     for i in 1..args.len() {
         let arg = args[i]
         if arg == "--json" { json = true }
+        else if arg == "--explain" && req.action == "run" { explain = true }
         else if arg == "--fresh" { req.fresh = true }
         else if arg == "--rerun" { req.rerun = true }
         else if arg.starts_with("-") || req.action != "run" { std.sys.Stdio.eprintln(HELP); return 2 }
@@ -344,6 +349,9 @@ priv fn drive() -> u8
         let mark = if row.ok { "PASS" } else { "FAIL" }
         let info = if row.tests > 0 { "${row.tests} tests, ${row.skipped} skipped" } else { row.digest.clone() }
         std.sys.Stdio.write_out("$mark  ${row.name}  ${row.mode}  ${row.ms}ms  $info\n")?
+        if explain {
+            std.sys.Stdio.write_out("      ${row.reason} · ${row.source}\n")?
+        }
         if !row.detail.is_empty() { std.sys.Stdio.eprintln(row.detail) }
     }
     if !rep.message.is_empty() { std.sys.Stdio.eprintln(rep.message) }

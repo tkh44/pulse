@@ -8,11 +8,40 @@ const ts = require('typescript');
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 const code = /\.[cm]?[jt]sx?$/;
 function analyze(file, source) {
-  const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, false);
+  const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
   const specs = new Set();
   let dynamic = !!ast.parseDiagnostics.length;
   function visit(n) {
+    if (ts.isTypeNode(n)) return;
     let target;
+    // A require passed as a value (including bound or aliased loaders) can
+    // execute imports that never appear as a direct call in the syntax tree.
+    if (ts.isIdentifier(n) && n.text === 'require') {
+      const parent = n.parent;
+      const direct = ts.isCallExpression(parent) && parent.expression === n;
+      const resolved =
+        ts.isPropertyAccessExpression(parent) &&
+        parent.expression === n &&
+        parent.name.text === 'resolve' &&
+        ts.isCallExpression(parent.parent) &&
+        parent.parent.expression === parent;
+      if (!direct && !resolved) dynamic = true;
+    }
+    if (ts.isIdentifier(n) && n.text === 'getBuiltinModule') {
+      const member = n.parent;
+      if (
+        ts.isPropertyAccessExpression(member) &&
+        ts.isCallExpression(member.parent) &&
+        member.parent.expression === member
+      ) {
+        target = member.parent.arguments[0];
+        if (!target) dynamic = true;
+      } else if (!ts.isTypeOfExpression(member.parent)) dynamic = true;
+    }
+    if (ts.isIdentifier(n) && ['createRequire', 'eval'].includes(n.text)) dynamic = true;
+    if (ts.isElementAccessExpression(n) && ['module', 'process'].includes(n.expression.text))
+      dynamic = true;
+    if (ts.isExternalModuleReference(n)) target = n.expression;
     if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) {
       if (!n.isTypeOnly && !n.importClause?.isTypeOnly) target = n.moduleSpecifier;
     }
@@ -40,7 +69,8 @@ function analyze(file, source) {
 }
 function createGraph(config) {
   const cache = new Map(),
-    parsed = new Map();
+    parsed = new Map(),
+    plans = new Map();
   const bounded = (m, k, v) => {
     if (m.size >= 32000) m.delete(m.keys().next().value);
     m.set(k, v);
@@ -49,9 +79,12 @@ function createGraph(config) {
   function files(root) {
     const out = new Map(),
       dirs = new Map();
-    function walk(rel) {
+    function walk(rel, child = false) {
       const absolute = path.resolve(root, rel);
-      const real = fs.realpathSync.native(absolute);
+      // Parent components were checked on descent. Re-resolve configured
+      // entries and symlinks instead of resolving every ancestor of every file.
+      const st = fs.lstatSync(absolute, { bigint: true });
+      const real = !child || st.isSymbolicLink() ? fs.realpathSync.native(absolute) : absolute;
       assert(
         absolute.startsWith(root + path.sep) && real.startsWith(root + path.sep),
         'input outside root: ' + rel
@@ -74,14 +107,14 @@ function createGraph(config) {
         });
         return;
       }
-      const st = fs.statSync(absolute, { bigint: true });
+
       if (st.isDirectory()) {
         const list = fs
           .readdirSync(absolute)
           .filter((n) => !config.exclude?.includes(rel + '/' + n))
           .sort();
         dirs.set(rel, list);
-        for (const f of list) walk(rel + '/' + f);
+        for (const f of list) walk(rel + '/' + f, true);
         return;
       }
       assert(st.isFile(), 'expected regular file: ' + rel);
@@ -112,10 +145,14 @@ function createGraph(config) {
   }
   function snapshot(root, install, selection) {
     const { out, dirs } = files(root);
-    const catalog = [...out.keys()].sort(),
-      tests = catalog.filter((p) =>
-        config.patterns.some((pattern) => path.matchesGlob(p, pattern))
-      );
+    const prev = plans.get(root);
+    const catalog = [...out.keys()].sort();
+    const digests = new Map(catalog.map((p) => [p, out.get(p).digest]));
+    const changed = new Set();
+    if (prev) {
+      for (const [p, digest] of digests) if (prev.digests.get(p) !== digest) changed.add(p);
+      for (const p of prev.digests.keys()) if (!digests.has(p)) changed.add(p);
+    }
     const edges = new Map();
     const defaults = catalog.filter((p) =>
       /(^|\/)(package(-lock)?\.json|tsconfig\.json|jsconfig\.json|yarn\.lock|pnpm-lock\.yaml)$/.test(
@@ -132,13 +169,22 @@ function createGraph(config) {
         [...dirs],
       ])
     );
+    // The salt covers directory membership and every package manifest.
+    // Never reuse an edge set when resolution could have changed.
+    const sameShape = prev?.salt === salt;
+    const tests = sameShape
+      ? prev.tests
+      : catalog.filter((p) => config.patterns.some((pattern) => path.matchesGlob(p, pattern)));
     function resolve(file, ref) {
       const p = path.normalize(path.join(path.dirname(file), ref)).replace(/\/$/, '');
       if (p.startsWith('../') || p === '..') return null;
       const base = p === '.' ? '' : p + '/';
-      if (out.has(p)) return p;
-      for (const ext of ['.js', '.json', '.cjs', '.ts', '.mjs'])
-        if (out.has(p + ext)) return p + ext;
+      const directoryOnly = /(^|\/)\.{1,2}$|\/$/.test(ref);
+      if (!directoryOnly && out.has(p)) return p;
+      // Node's extension search does not implicitly load .cjs, .mjs or
+      // TypeScript siblings before a package directory.
+      if (!directoryOnly)
+        for (const ext of ['.js', '.json', '.node']) if (out.has(p + ext)) return p + ext;
       if (out.has(base + 'package.json')) {
         const main = JSON.parse(
           fs.readFileSync(path.join(root, base + 'package.json'), 'utf8')
@@ -148,29 +194,37 @@ function createGraph(config) {
             out.has(x)
           );
       }
-      return ['index.js', 'index.json', 'index.ts'].map((x) => base + x).find((x) => out.has(x));
+      return ['index.js', 'index.json', 'index.node'].map((x) => base + x).find((x) => out.has(x));
     }
     function adjacent(p) {
       if (edges.has(p)) return edges.get(p);
       const item = out.get(p),
         children = new Set();
-      if (item.link) return null;
-      if (item.source === null) return children;
+      if (item.link) return { children, opaque: true };
+      // Binary fixtures from a reviewed inputs list are leaves. An unknown
+      // extension reached through a loader is handled at the importing edge.
+      if (item.source === null) return { children };
       const key = path.extname(p) + item.digest;
       const info = parsed.get(key) ?? bounded(parsed, key, analyze(p, item.source));
       let opaque = info.dynamic;
+      let unresolved = false;
       for (const ref of info.specs) {
         if (ref.startsWith('.')) {
           const child = resolve(p, ref);
-          if (child) children.add(child);
-          else opaque = true;
+          if (child) {
+            children.add(child);
+            if (!code.test(child) && !child.endsWith('.json')) opaque = true;
+          } else unresolved = true;
+        } else if (path.isAbsolute(ref) || ref.startsWith('file:')) {
+          // An absolute target may point into a different checkout.
+          unresolved = true;
         } else if (isBuiltin(ref)) {
-          if (/^(?:node:)?(?:fs(?:\/promises)?|child_process|worker_threads|vm)$/.test(ref))
+          if (/^(?:node:)?(?:fs(?:\/promises)?|child_process|worker_threads|vm|module)$/.test(ref))
             opaque = true;
         } else if (
           ref === pkg.name ||
           ref.startsWith(pkg.name + '/') ||
-          /^(?:#|\/|file:|data:)/.test(ref) ||
+          /^(?:#|data:)/.test(ref) ||
           ref === 'esbuild'
         )
           opaque = true;
@@ -185,9 +239,11 @@ function createGraph(config) {
             }
           else children.add(target);
         }
-        opaque = false;
+        opaque = unresolved = false;
       }
-      const result = opaque ? null : children;
+      // A missing local edge may live outside the configured scope. A
+      // broader hash cannot prove that file is unchanged, so bypass reuse.
+      const result = { children, opaque, unresolved };
       edges.set(p, result);
       return result;
     }
@@ -195,31 +251,39 @@ function createGraph(config) {
     for (const [name, t] of Object.entries(config.commands || {})) named.set(name, t);
     assert(tests.length, 'no tests matched');
     const names = selection.length ? selection : [...named.keys()];
-    const broadHash = sha(JSON.stringify(catalog.map((p) => [p, out.get(p).digest])));
-    return names.map((name) => {
+    let broadHash;
+    const jobs = names.map((name) => {
       const t = named.get(name);
       assert(t && out.has(t.entry), 'unknown suite task ' + name);
+      const last = prev?.jobs.get(name);
+      if (last && sameShape && (!changed.size || !last.files.some((p) => changed.has(p)))) {
+        return { ...last, changes: [], installChanged: false, shapeChanged: false };
+      }
       const reached = new Set(),
         todo = [t.entry, ...(t.imports || [])];
-      let broad = false;
+      let broad = todo.some((p) => !code.test(p) && !p.endsWith('.json')),
+        unresolved = false;
       while (todo.length) {
         const p = todo.pop();
         if (reached.has(p)) continue;
         reached.add(p);
         assert(out.has(p), 'missing graph input ' + p);
         const next = adjacent(p);
-        if (!next) {
-          broad = true;
-          break;
-        }
-        for (const dependency of next) todo.push(dependency);
+        broad ||= !!(next.opaque || next.unresolved);
+        unresolved ||= !!next.unresolved;
+        for (const dependency of next.children) todo.push(dependency);
       }
       const files = broad ? catalog : [...reached].sort();
       const signature = broad
-        ? broadHash
+        ? (broadHash ??= sha(JSON.stringify([...digests])))
         : sha(JSON.stringify(files.map((p) => [p, out.get(p).digest])));
       const version = sha(JSON.stringify([name, salt, signature]));
       const isolated = config.isolated?.includes(name) === true;
+      const changes = last
+        ? [...changed]
+            .filter((p) => !sameShape || reached.has(p) || broad || last.files.includes(p))
+            .slice(0, 5)
+        : null;
       return {
         name,
         t,
@@ -229,15 +293,28 @@ function createGraph(config) {
         files,
         broad,
         isolated,
-        key: config.reuse === true && !isolated ? version : '',
+        unresolved,
+        changes,
+        shapeChanged: !!last && !sameShape,
+        installChanged: !!last && prev.install !== install,
+        key: config.reuse === true && !isolated && !unresolved ? version : '',
       };
     });
+    plans.set(root, {
+      install,
+      salt,
+      tests,
+      digests,
+      jobs: new Map(jobs.map((job) => [job.name, job])),
+    });
+    return jobs;
   }
   return {
     snapshot,
     clear() {
       cache.clear();
       parsed.clear();
+      plans.clear();
     },
   };
 }

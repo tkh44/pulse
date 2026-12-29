@@ -337,15 +337,17 @@ async function reset() {
 async function execute(msg) {
   const batches = current;
   current = null;
-  const pending = batches.flatMap(({ jobs }, index) =>
-    msg.groups[index].map((name) => jobs.find((j) => j.name === name))
-  );
+  const pending = batches.flatMap(({ jobs }, index) => {
+    const byName = new Map(jobs.map((j) => [j.name, j]));
+    return msg.groups[index].map((name) => byName.get(name));
+  });
   // One queue, one concurrency budget. Only share successful opt-in results.
   const unique = new Map(),
     duplicates = new Map(),
     queue = [];
   for (const job of pending) {
-    const identity = job.key || (job.isolated && cfg.suite.reuse ? job.version : '');
+    const identity =
+      job.key || (job.isolated && !job.unresolved && cfg.suite.reuse === true ? job.version : '');
     if (identity && unique.has(identity)) duplicates.set(job, unique.get(identity));
     else {
       unique.set(identity, job);
@@ -372,6 +374,7 @@ async function execute(msg) {
           name: j.name,
           broad: j.broad,
           files: j.files?.length,
+          reason: j.reason,
           key: j.key,
         });
         result = await (j.t.kind === 'test'
@@ -392,7 +395,7 @@ async function execute(msg) {
         tests: result.tests,
         skipped: result.skipped,
       });
-      rows.set(j, { name: j.name, key: j.key, source: j.root, ms, ...result });
+      rows.set(j, { name: j.name, key: j.key, source: j.root, reason: j.reason, ms, ...result });
     }
   }
   async function runQueue() {
@@ -407,8 +410,12 @@ async function execute(msg) {
   await runQueue();
   for (const [copy, original] of duplicates) {
     const row = rows.get(original);
-    if (row.ok) rows.set(copy, { ...row, mode: 'shared', ms: 0 });
-    else queue.push(copy);
+    if (row.ok)
+      rows.set(copy, { ...row, mode: 'shared', ms: 0, reason: 'same inputs in this batch' });
+    else {
+      copy.reason = 'matching job failed in another worktree';
+      queue.push(copy);
+    }
   }
   if (queue.length) await runQueue();
   for (const { root, names, jobs } of batches) {
@@ -424,6 +431,27 @@ async function execute(msg) {
     failures: [...rows.values()].filter((r) => !r.ok).length,
   });
   return { rows: pending.map((j) => rows.get(j)) };
+}
+function explain(job, msg) {
+  if (msg.fresh) return 'fresh execution requested';
+  if (msg.rerun) return 'rerun requested';
+  if (job.unresolved) return 'unresolved local import, result reuse disabled';
+  if (job.isolated) return 'isolated check, no reuse across batches';
+  if (!job.key) return 'reuse disabled';
+  if (
+    job.t.kind === 'bundle' &&
+    written.has(job.version) &&
+    !validArtifact(written.get(job.version))
+  )
+    return 'missing or damaged output';
+  if (job.installChanged) return 'dependency installation changed';
+  if (job.changes === null) return 'first scan of this selection';
+  if (job.changes?.length) {
+    const kind = job.shapeChanged ? 'scope or manifest' : job.broad ? 'full scope' : 'dependency';
+    return kind + ' changed · ' + job.changes.join(', ');
+  }
+  if (job.shapeChanged) return 'directory membership changed';
+  return 'no matching successful result';
 }
 async function dispatch(msg) {
   if (msg.action === 'status')
@@ -452,7 +480,7 @@ async function dispatch(msg) {
     const names = msg.tasks.length ? msg.tasks : (cfg.defaults ?? []);
     emit('scan', { root: msg.root });
     assert(names.length === new Set(names).size, 'empty or duplicate task selection');
-    const jobs = snapshot(msg.root, names);
+    const jobs = snapshot(msg.root, names).map((job) => ({ ...job, reason: explain(job, msg) }));
     assert(jobs.length, 'empty selection');
     emit('plan', {
       root: msg.root,

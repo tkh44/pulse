@@ -118,6 +118,16 @@ test('six clients, two different dependencies, timing checks and a one-tree fail
   assert(first.some((r) => r.clients === 6));
   const next = await batch();
   assert(
+    next.every(
+      (r) => r.rows.find((j) => j.name === 'src/a.test.cjs').reason === 'matching successful result'
+    )
+  );
+  const explanation = await run(binary, ['run', 'src/a.test.cjs', '--explain'], {
+    cwd: roots[0],
+    env,
+  });
+  assert.match(explanation.stdout, /matching successful result/);
+  assert(
     next
       .flatMap((r) => r.rows)
       .filter((j) => j.mode === 'process')
@@ -132,8 +142,13 @@ test('six clients, two different dependencies, timing checks and a one-tree fail
     bad.map((r) => r.code),
     [0, 0, 1, 0, 0, 0]
   );
-  assert.equal((await call(roots[2], 'run', 'src/a.test.cjs')).code, 1);
+  assert.equal(bad[2].rows.find((j) => !j.ok).reason, 'dependency changed · src/leaf.js');
+  const retry = await call(roots[2], 'run', 'src/a.test.cjs');
+  assert.equal(retry.code, 1);
+  assert.equal(retry.rows[0].reason, 'no matching successful result');
   fs.writeFileSync(roots[2] + '/src/leaf.js', 'module.exports=1;');
-  assert.equal((await call(roots[2], 'run', 'src/a.test.cjs', '--fresh')).code, 0);
+  const fresh = await call(roots[2], 'run', 'src/a.test.cjs', '--fresh');
+  assert.equal(fresh.code, 0);
+  assert.equal(fresh.rows[0].reason, 'fresh execution requested');
   assert(fs.readFileSync(trace, 'utf8').includes('"clients":6'));
 });

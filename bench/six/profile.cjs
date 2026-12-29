@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const scopes = {
   graphql: ['src', 'resources'],
   commander: ['index.js', 'lib', 'tests', 'examples', 'typings'],
-  stringify: ['index.js', 'lib', 'test', 'types', 'examples', 'build'],
+  stringify: ['index.js', 'lib', 'test', 'types', 'examples', 'build', 'benchmark/fixtures'],
 };
 function profile(id, roots, trace) {
   const suite = { patterns: specs[id].patterns, scope: scopes[id], reuse: true };

@@ -22,9 +22,17 @@ The graph includes transitive file bytes, common manifests, Node version, the re
 | `allowedSkips` | Exact skipped case names that are permitted in discovered tests. The default rejects skips. |
 | `commands` | Named Node scripts with an `entry`, optional `args` and additional module roots in `imports`. Success follows the exit code. Standard output is included in the JSON row. |
 
-Recognized filesystem access, subprocesses, workers and unresolved imports can widen a job to the entire scope. A reviewed `suite.extra` entry can replace that fallback with explicit additional inputs. Its key is the module path, and its value is an object with the reviewed source's `sha256` and an `inputs` array. Any change to that module disables the override.
+Recognized filesystem access, indirect loaders, subprocesses and workers can widen a job to the entire scope. A literal relative import that Pulse cannot resolve in scope, an absolute path or a file URL disables reuse for the affected job. The file can still run. Check `--explain` and add missing input directories to `scope`. A reviewed `suite.extra` entry can replace that fallback with explicit additional inputs. Its key is the module path, and its value is an object with the reviewed source's `sha256` and an `inputs` array. Any change to that module disables the override.
 
 The graph cannot infer all custom loaders, aliases, dynamically constructed paths, network calls or environmental inputs. Transient changes reversed between snapshots can escape detection. Use `--fresh` for state-sensitive validation. Only share results between trusted checkouts with matching immutable dependencies.
+
+## Understanding a rerun
+
+`pulse run --explain` prints the reason and origin below each job. The same fields appear as `reason` and `source` in `--json` rows. The dashboard shows reasons for executed jobs and accepts changed paths in its filter.
+
+Pulse compares each checkout with its previous scan. When inputs change, the reason lists up to five relative paths. A dependency change identifies files in the job's graph. A full-scope change may be unrelated to the job because the loader or filesystem access required a conservative fallback. A scope or manifest change can affect module resolution for the entire checkout. Jobs outside the preceding selection can appear as first scans. A matching pass always reports its reuse and origin.
+
+Pulse checks metadata and hashes changed inputs before and after execution. When directory membership, manifests and installation match, a job whose inputs have identical digests can keep its previous graph. `pulse clear` drops these plans along with saved passes.
 
 ## Named tasks
 

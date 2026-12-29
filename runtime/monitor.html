@@ -125,6 +125,14 @@
     td:first-child {
       font-family: ui-monospace, monospace;
     }
+    td small {
+      display: block;
+      margin-top: 4px;
+      color: #a8b7cc;
+      font:
+        12px/1.4 system-ui,
+        sans-serif;
+    }
     .scroll {
       max-height: 350px;
       overflow: auto;
@@ -182,7 +190,7 @@
     <section>
       <div class="row">
         <h2>Executed jobs</h2>
-        <input id="filter" aria-label="Filter jobs" placeholder="Filter by job or worktree" />
+        <input id="filter" aria-label="Filter jobs" placeholder="Job, worktree or reason" />
       </div>
       <div class="scroll">
         <table>
@@ -221,7 +229,7 @@
         new Date(b.start).toLocaleString() +
           '   ·   ' +
           b.roots.length +
-          ' worktrees   ·   ' +
+          (b.roots.length === 1 ? ' worktree   ·   ' : ' worktrees   ·   ') +
           b.jobs.filter((j) => j.end == null).length +
           ' running'
       );
@@ -230,7 +238,7 @@
       put('executed', b.jobs.length);
       put('reused', b.end && b.state !== 'Discarded' ? b.requested - b.jobs.length : '—');
       const n = Math.max(1, ...b.jobs.map((j) => j.slot + 1));
-      put('lanes', n + ' peak concurrent jobs');
+      put('lanes', n + (n === 1 ? ' peak concurrent job' : ' peak concurrent jobs'));
       const svg = $('chart'),
         w = Math.max(270, svg.clientWidth),
         height = n * 13 + 36;
@@ -266,13 +274,14 @@
           fill: color,
           opacity: j.end == null ? 0.6 : 1,
         });
-        rect.onmouseenter = () => put('info', j.root + ' · ' + j.name + ' · ' + fmt(j.duration));
+        rect.onmouseenter = () =>
+          put('info', [j.root, j.name, fmt(j.duration), j.reason].filter(Boolean).join(' · '));
       }
       const query = $('filter').value.toLowerCase(),
         body = $('rows');
       body.replaceChildren();
       for (const j of jobs.sort((a, b) => b.duration - a.duration)) {
-        if (!(j.name + ' ' + j.root).toLowerCase().includes(query)) continue;
+        if (![j.name, j.root, j.reason].join(' ').toLowerCase().includes(query)) continue;
         const tr = document.createElement('tr');
         for (const v of [
           j.name,
@@ -289,6 +298,11 @@
         ]) {
           const td = document.createElement('td');
           td.textContent = v;
+          if (!tr.children.length && j.reason) {
+            const reason = document.createElement('small');
+            reason.textContent = j.reason;
+            td.append(reason);
+          }
           tr.append(td);
         }
         body.append(tr);
@@ -313,7 +327,7 @@
                   new Date(b.start).toLocaleTimeString() +
                   ' · ' +
                   b.roots.length +
-                  ' trees · ' +
+                  (b.roots.length === 1 ? ' tree · ' : ' trees · ') +
                   b.state,
                 idOf(b)
               )

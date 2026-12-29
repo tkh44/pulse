@@ -6,7 +6,12 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { once } = require('node:events');
 const { dir, paths } = require('./projects.cjs');
 const { profile } = require('./profile.cjs');
-const pulse = path.resolve(__dirname, '../../pulse');
+const pulse = path.resolve(
+  process.env.PULSE_BENCH_BINARY || path.resolve(__dirname, '../../pulse')
+);
+const repeats = Number(process.env.PULSE_BENCH_REPEATS ?? 1);
+if (!Number.isInteger(repeats) || repeats < 1 || repeats > 100)
+  throw Error('Expected 1–100 repeats');
 const run = require('node:util').promisify(cp.execFile);
 async function session(id, round, callback) {
   const roots = paths(id),
@@ -81,7 +86,11 @@ async function session(id, round, callback) {
 }
 async function bench(id, round) {
   await session(id, round, async ({ batch }) => {
-    for (const name of ['cold', 'repeat']) {
+    for (const name of [
+      'cold',
+      'repeat',
+      ...Array.from({ length: repeats - 1 }, (_, i) => 'repeat' + (i + 2)),
+    ]) {
       const result = await batch(name);
       if (result.rows.some((r) => r.code)) throw Error('invalid ' + name + ' trial');
     }
