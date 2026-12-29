@@ -1,0 +1,8 @@
+/pulse
+/local/
+node_modules/
+*.ndjson
+*.log
+pulse.config.json
+.env
+.env.*

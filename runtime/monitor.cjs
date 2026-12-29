@@ -1,0 +1,88 @@
+'use strict';
+const http = require('node:http'),
+  path = require('node:path'),
+  fs = require('node:fs');
+function monitor({ port, replay }) {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('invalid dashboard port');
+  const history = [];
+  let current;
+  function event(e, archived = false) {
+    if (!current || current.batch !== e.batch || current.archived !== archived) {
+      current = { batch: e.batch, start: e.time, archived, roots: [], jobs: [], state: 'Planning' };
+      history.unshift(current);
+      if (history.length > 16) history.pop();
+    }
+    const b = current;
+    const root = e.root ? path.basename(e.root) : '';
+    if (e.event === 'scan') b.roots.push(root);
+    if (e.event === 'schedule')
+      Object.assign(b, {
+        requested: e.requested,
+        queued: e.queued,
+        duplicates: e.duplicates,
+        state: 'Running',
+      });
+    if (e.event === 'start') {
+      const busy = new Set(b.jobs.filter((j) => j.end == null).map((j) => j.slot));
+      let slot = 0;
+      while (busy.has(slot)) slot++;
+      b.jobs.push({
+        name: e.name,
+        root,
+        slot,
+        start: e.time - b.start,
+        files: e.files,
+        broad: e.broad,
+      });
+    }
+    if (e.event === 'end') {
+      const j = b.jobs.findLast((j) => j.name === e.name && j.root === root && j.end == null);
+      if (j)
+        Object.assign(j, {
+          end: e.time - b.start,
+          ms: e.ms,
+          ok: e.ok,
+          tests: e.tests,
+          skipped: e.skipped,
+        });
+    }
+    if (e.event === 'error' || e.event === 'complete') {
+      b.end = e.time;
+      b.state = e.event === 'error' ? 'Discarded' : e.failures ? 'Failed' : 'Passed';
+    }
+  }
+  if (replay)
+    for (const line of fs.readFileSync(replay, 'utf8').trim().split('\n'))
+      if (line) event(JSON.parse(line), true);
+  const page = fs.readFileSync(path.join(__dirname, 'monitor.html'));
+  const server = http.createServer((req, res) => {
+    if (
+      req.headers.host !== '127.0.0.1:' + port ||
+      req.method !== 'GET' ||
+      !['/', '/activity'].includes(req.url)
+    ) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    const data = req.url === '/activity';
+    res.writeHead(200, {
+      'Content-Type': data ? 'application/json' : 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy':
+        "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    });
+    res.end(data ? JSON.stringify(history) : page);
+  });
+  server.listen(port, '127.0.0.1');
+  server.unref();
+  return {
+    event,
+    close() {
+      server.close();
+      server.closeAllConnections();
+    },
+  };
+}
+module.exports = { monitor };

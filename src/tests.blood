@@ -1,0 +1,33 @@
+namespace pulse
+
+test "distinguish cross-tree hits and forced runs" {
+    let saved = Row { name: "one", key: "version", ok: true, source: "/a" }
+    let state = State { cache: [saved.clone()] }
+    let out = Report {}
+    let req = Request { action: "run", root: "/b" }
+    assert plan(req, [saved.clone()], state, mut out).is_empty()
+    assert out.rows[0].mode == "shared"
+    req.root = "/a"
+    assert plan(req, [saved.clone()], state, mut out).is_empty()
+    assert out.rows[1].mode == "cached"
+    req.rerun = true
+    assert plan(req, [saved.clone()], state, mut out).len() == 1
+    req.rerun = false
+    req.fresh = true
+    assert plan(req, [saved.clone()], state, mut out).len() == 1
+}
+
+test "missing artifact or different input forces execution" {
+    let saved = Row { name: "one", key: "version", ok: true }
+    let state = State { cache: [saved] }
+    let req = Request { action: "run" }
+    let out = Report {}
+    let rows: Vec<Row> = [
+        Row { name: "one", key: "version", usable: false },
+        Row { name: "one", key: "other" },
+        Row { name: "other", key: "version" },
+        Row { name: "opt-out" },
+    ]
+    assert plan(req, rows, state, mut out).len() == 4
+    assert out.rows.is_empty()
+}

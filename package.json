@@ -1,0 +1,13 @@
+{
+  "name": "pulse-worktrees",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/*.test.cjs",
+    "demo": "node examples/demo.cjs"
+  },
+  "dependencies": {
+    "typescript": "6.0.3"
+  },
+  "license": "MIT",
+  "description": "Share deterministic Node.js test and build results across local Git worktrees."
+}

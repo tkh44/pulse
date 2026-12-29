@@ -1,0 +1,362 @@
+namespace pulse
+
+priv const HELP: str = """
+Pulse · local validation for agents
+  pulse serve CONFIG                 foreground service for trusted worktrees
+  pulse run [NAME ...] [--json]      validate named tasks or the default set
+       --rerun                       bypass results, allow warm workers
+       --fresh                       bypass results and warm workers
+  pulse status | clear | stop        inspect or control this local session
+Use the checkout root as cwd. Set PULSE_SOCKET to choose a private session.
+"""
+
+@derive(std.Json)
+priv struct Request {
+    action: str,
+    root: str = "",
+    tasks: Vec<str> = [],
+    groups: Vec<Vec<str>> = [],
+    fresh: bool = false,
+    rerun: bool = false,
+}
+
+@derive(std.Json)
+priv struct Row {
+    name: str,
+    key: str = "",
+    mode: str = "",
+    source: str = "",
+    usable: bool = true,
+    ok: bool = false,
+    ms: u64 = 0,
+    tests: u64 = 0,
+    skipped: u64 = 0,
+    detail: str = "",
+    digest: str = "",
+    artifact: str = "",
+    cases: Vec<str> = [],
+    omitted: Vec<str> = [],
+    output: str = "",
+}
+
+@derive(std.Json)
+priv struct Report {
+    code: u8 = 0,
+    message: str = "",
+    rows: Vec<Row> = [],
+    elapsed_ms: u64 = 0,
+    clients: u64 = 1,
+    paired: bool = false,
+    entries: u64 = 0,
+    hits: u64 = 0,
+    executions: u64 = 0,
+}
+
+priv struct State {
+    cache: Vec<Row> = [],
+    hits: u64 = 0,
+    executions: u64 = 0,
+}
+
+priv fn store(mut state: State, row: Row) fails { NotFound } {
+    if row.key.is_empty() { return }
+    for i in 0..state.cache.len() {
+        if state.cache[i].key == row.key {
+            let _ = state.cache.remove(i)?
+            break
+        }
+    }
+    if !row.ok { return }
+    if state.cache.len() >= 2048 { let _ = state.cache.remove(0)? }
+    state.cache.push(row.clone())
+}
+
+priv fn plan(request: Request, rows: Vec<Row>, state: State, mut out: Report) -> Vec<str> {
+    let pending: Vec<str> = []
+    for row in rows {
+        let found = false
+        if row.usable && !request.fresh && !request.rerun && !row.key.is_empty() {
+            for saved in state.cache {
+                if saved.key == row.key && saved.name == row.name {
+                    let hit = saved.clone()
+                    hit.mode = if hit.source == request.root { "cached" } else { "shared" }
+                    hit.ms = 0
+                    out.rows.push(move hit)
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found { pending.push(row.name.clone()) }
+    }
+    move pending
+}
+
+priv fn exchange(mut host: std.sys.IoChild, msg: Request) -> Report needs { std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed } {
+    host.write_all("${std.json.encode(msg)}\n")?
+    let buf = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 600_000_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.io(.TimedOut, "runtime") }
+        if host.read_stdout_within(mut buf, until - now)? == 0 {
+            fail std.sys.io(.UnexpectedEof, "runtime")
+        }
+        if buf.len() > 8_000_000 { fail std.sys.io(.Invalid, "oversize response") }
+        if buf.view_of()[buf.len()-1] == '\n' { break }
+    }
+    let text = buf.to_str()?
+    let result: Report = std.json.decode(text) catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "runtime report"),
+    }
+    move result
+}
+
+priv struct Batch {
+    listed: Report = Report {},
+    result: Report = Report {},
+    todo: Vec<str> = [],
+}
+
+priv fn prepare(mut host: std.sys.IoChild, state: State, req: Request) -> Batch
+    needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let batch = Batch {}
+    batch.listed = exchange(mut host, req)?
+    if batch.listed.code != 0 {
+        batch.result = batch.listed.clone()
+        return move batch
+    }
+    let result = Report {}
+    batch.todo = plan(req, batch.listed.rows, state, mut result)
+    batch.result = move result
+    move batch
+}
+
+priv fn record(mut state: State, mut batch: Batch, ran: Report, offset: u64)
+    fails { std.sys.IoError, NotFound } {
+    if batch.listed.code != 0 || batch.listed.rows.is_empty() { return }
+    if ran.code == 2 {
+        state.cache.clear()
+        batch.result = ran.clone()
+        return
+    }
+    state.hits += batch.result.rows.len()
+    for i in 0..batch.todo.len() {
+        let row = ran.rows[offset+i]
+        if row.name != batch.todo[i] || !(batch.listed.rows.any { item => item.name == row.name && item.key == row.key }) {
+            fail std.sys.io(.Invalid, "mismatched job result")
+        }
+        if row.mode == "shared" { state.hits += 1 }
+        else {
+            state.executions += 1
+            // A flaky or undeclared dependency can make matching jobs disagree.
+            // Keep a failure from being overwritten by a pass in the same batch.
+            if !row.ok || !(ran.rows.any { other => !other.ok && other.key == row.key }) {
+                store(mut state, row)?
+            }
+        }
+        if !row.ok { batch.result.code = 1 }
+        batch.result.rows.push(row.clone())
+    }
+}
+
+priv fn execute_all(mut host: std.sys.IoChild, mut state: State, fresh: bool, mut batches: Vec<Batch>)
+    needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let request = Request { action: "execute", fresh: fresh }
+    let count = 0u64
+    for batch in batches {
+        request.groups.push(batch.todo.clone())
+        count += batch.todo.len()
+    }
+    let ran = exchange(mut host, request)?
+    if ran.code != 2 && ran.rows.len() != count {
+        fail std.sys.io(.Invalid, "incomplete job set")
+    }
+    let offset = 0u64
+    for i in 0..batches.len() {
+        record(mut state, mut batches[i], ran, offset)?
+        batches[i].result.paired = batches.len() > 1
+        batches[i].result.clients = batches.len()
+        offset += batches[i].todo.len()
+    }
+}
+
+// Each stack frame owns one connection. The last arrival dispatches the whole batch.
+// A forced run, control command or repeat root is an ordering barrier.
+priv fn gather(listener: std.os.Fd, mut poller: std.sys.Poller, mut host: std.sys.IoChild,
+    mut state: State, mut batches: Vec<Batch>, mut roots: Vec<str>) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, NotFound } {
+    let events: Vec<std.sys.PollEvent> = []
+    if batches.len() >= 6 || std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0 {
+        execute_all(mut host, mut state, false, mut batches)?
+        return false
+    }
+    let peer = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let start = std.sys.Clock.now()
+    let req = request_from(peer) catch { _ => { std.sys.Stdio.eprintln("invalid client input"); Request { action: "invalid" } } }
+    if req.action != "run" || req.fresh || req.rerun || roots.contains(req.root) {
+        execute_all(mut host, mut state, false, mut batches)?
+        let result = single(mut host, mut state, req)?
+        reply(peer, state, mut result, start)
+        return req.action == "stop"
+    }
+    req.action = "append"
+    let next = prepare(mut host, state, req)?
+    if next.listed.code != 0 {
+        reply(peer, state, mut next.result, start)
+        execute_all(mut host, mut state, false, mut batches)?
+        return false
+    }
+    roots.push(req.root.clone())
+    let i = batches.len()
+    batches.push(move next)
+    let stop = gather(listener, mut poller, mut host, mut state, mut batches, mut roots)?
+    reply(peer, state, mut batches[i].result, start)
+    stop
+}
+
+priv fn single(mut host: std.sys.IoChild, mut state: State, req: Request) -> Report
+    needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, NotFound } {
+    if req.action == "clear" {
+        state = State {}
+        return exchange(mut host, req)?
+    }
+    if req.action == "stop" { return Report { message: "stopped" } }
+    if req.action == "status" { return exchange(mut host, req)? }
+    if req.action != "run" { return Report { code: 2, message: "unknown action" } }
+    let a = prepare(mut host, state, req)?
+    if a.listed.code != 0 { return a.result.clone() }
+    let batches: Vec<Batch> = [a]
+    execute_all(mut host, mut state, req.fresh, mut batches)?
+    batches[0].result.clone()
+}
+
+priv fn reply(peer: std.os.Fd, state: State, mut rep: Report, start: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    rep.elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+    rep.entries = state.cache.len()
+    rep.hits = state.hits
+    rep.executions = state.executions
+    std.sys.Net.send(peer, "${std.json.encode(rep)}\n") catch { _ => std.sys.Stdio.eprintln("client disconnected") }
+}
+
+priv fn request_from(peer: std.os.Fd) -> Request needs { std.sys.Net }
+    fails { std.sys.IoError, std.Malformed } {
+    let text = receive(peer, 65536)?
+    let req: Request = std.json.decode(text) catch { _ => fail std.sys.io(.Invalid, "bad request") }
+    move req
+}
+
+priv fn receive(fd: std.os.Fd, limit: u64) -> str needs { std.sys.Net }
+    fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut buf, 65536)? > 0 {
+        if buf.len() > limit { fail std.sys.io(.Invalid, "oversize request") }
+    }
+    buf.to_str()?
+}
+
+priv fn serve(path: str, config: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, NotFound } {
+    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close(move lock) catch { _ => std.sys.Stdio.eprintln("lock closed with error") }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    if std.sys.Fs.exists(path)? {
+        if !(std.sys.Fs.lstat(path)?.kind is .Other) { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.remove(path)?
+    }
+    let cmd = std.sys.command("node")
+    let root = std.path.parent(std.sys.Process.self_path()?)?
+    std.sys.arg(mut cmd, std.path.join(root, "runtime/host.cjs"))
+    std.sys.arg(mut cmd, std.sys.Fs.resolve(config)?)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Inherit
+    let host = std.sys.spawn_io(cmd, opts)?
+    defer host.abort()
+    let ready = exchange(mut host, Request { action: "status" })?
+    if ready.code != 0 { std.sys.Stdio.eprintln(ready.message); return 2 }
+    let listener = std.sys.Unix.listen_with_mode(path, 32, 384u32)?
+    defer std.sys.Net.close_quiet(move listener)
+    defer { let _ = try std.sys.Fs.remove(path) }
+    std.sys.Stdio.eprintln("Pulse · $path · ${ready.message}")
+    let state = State {}
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    loop {
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let start = std.sys.Clock.now()
+        let req = request_from(peer) catch { _ => { std.sys.Stdio.eprintln("invalid client input"); continue } }
+        if req.action != "run" || req.fresh || req.rerun {
+            let rep = single(mut host, mut state, req)?
+            reply(peer, state, mut rep, start)
+            if req.action == "stop" { break }
+            continue
+        }
+        let a = prepare(mut host, state, req)?
+        if a.listed.code != 0 {
+            reply(peer, state, mut a.result, start)
+            continue
+        }
+        let batches: Vec<Batch> = [a]
+        let roots: Vec<str> = [req.root.clone()]
+        let stop = gather(listener, mut poller, mut host, mut state, mut batches, mut roots)?
+        reply(peer, state, mut batches[0].result, start)
+        if stop { break }
+    }
+    host.close_stdin()
+    let _ = host.wait_within(3_000_000_000)?
+    0
+}
+
+priv fn drive() -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, NotFound } {
+    let args = std.os.args()
+    if args.is_empty() || args.contains("--help") { std.sys.Stdio.write_out("$HELP\n")?; return 0 }
+    let path = std.sys.Env.var("PULSE_SOCKET") ?? std.path.join(std.os.env("XDG_RUNTIME_DIR")?, "pulse.sock")
+    if !path.starts_with("/") { fail std.sys.io(.Invalid, "socket must be absolute") }
+    std.sys.Process.ignore_sigpipe()
+    if args[0] == "serve" && args.len() == 2 { return serve(path, args[1])? }
+    let req = Request { action: args[0].clone(), root: std.sys.Fs.resolve(".")? }
+    let json = false
+    for i in 1..args.len() {
+        let arg = args[i]
+        if arg == "--json" { json = true }
+        else if arg == "--fresh" { req.fresh = true }
+        else if arg == "--rerun" { req.rerun = true }
+        else if arg.starts_with("-") || req.action != "run" { std.sys.Stdio.eprintln(HELP); return 2 }
+        else { req.tasks.push(arg.clone()) }
+    }
+    let conn = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move conn)
+    std.sys.Net.send(conn, std.json.encode(req))?
+    std.sys.Net.shutdown_write(conn)?
+    let text = receive(conn, 10_000_000)?
+    let rep: Report = std.json.decode(text) catch { _ => fail std.sys.io(.Invalid, "service disconnected") }
+    if json { std.sys.Stdio.write_out(text)?; return rep.code }
+    for row in rep.rows {
+        let mark = if row.ok { "PASS" } else { "FAIL" }
+        let info = if row.tests > 0 { "${row.tests} tests, ${row.skipped} skipped" } else { row.digest.clone() }
+        std.sys.Stdio.write_out("$mark  ${row.name}  ${row.mode}  ${row.ms}ms  $info\n")?
+        if !row.detail.is_empty() { std.sys.Stdio.eprintln(row.detail) }
+    }
+    if !rep.message.is_empty() { std.sys.Stdio.eprintln(rep.message) }
+    std.sys.Stdio.eprintln("Pulse · ${rep.elapsed_ms}ms · session ${rep.executions} executed, ${rep.hits} reused, ${rep.entries} cached")
+    rep.code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        drive() catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Pulse I/O error at $path. Check the service and socket."); 2 },
+            std.Malformed { .. } => 2,
+            NotFound { .. } => { std.sys.Stdio.eprintln("Pulse requires a runtime directory or PULSE_SOCKET"); 2 },
+        }
+    }
+}

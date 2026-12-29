@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="UTF-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Pulse · Validation activity</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #10161e;
+      color: #e4edf5;
+      font:
+        14px/1.45 system-ui,
+        sans-serif;
+      margin: auto;
+      padding: 30px 5vw;
+      max-width: 1420px;
+      font-variant-numeric: tabular-nums;
+    }
+    header,
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    strong {
+      font-size: 23px;
+      letter-spacing: -0.7px;
+    }
+    header {
+      padding-bottom: 20px;
+      border-bottom: 1px solid #34404b;
+    }
+    h1 {
+      font-size: 26px;
+      letter-spacing: -0.7px;
+      margin: 26px 0 2px;
+    }
+    h2 {
+      font-size: 17px;
+      margin: 0;
+    }
+    small,
+    label,
+    .sub {
+      color: #9eafc4;
+      font-size: 13px;
+    }
+    #connection,
+    #state {
+      color: #61dfc8;
+      font-weight: 600;
+    }
+    select,
+    input {
+      background: #17222f;
+      color: inherit;
+      border: 1px solid #3f5265;
+      border-radius: 6px;
+      padding: 9px;
+      font: inherit;
+      max-width: 100%;
+    }
+    section,
+    .stats {
+      background: #161f2b;
+      border: 1px solid #2a3749;
+      border-radius: 10px;
+      padding: 20px;
+      margin-top: 20px;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 15px;
+    }
+    .stats b {
+      display: block;
+      font-size: 26px;
+      font-weight: 550;
+      margin-top: 5px;
+    }
+    #chart {
+      width: 100%;
+      margin: 13px 0 0;
+      display: block;
+    }
+    .job {
+      cursor: pointer;
+    }
+    .job:hover {
+      stroke: white;
+      stroke-width: 1;
+    }
+    #info {
+      min-height: 22px;
+      color: #adbed2;
+      overflow-wrap: anywhere;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      text-align: left;
+      margin-top: 10px;
+      font-size: 13px;
+    }
+    td,
+    th {
+      padding: 9px 7px;
+      border-top: 1px solid #29374a;
+    }
+    th {
+      color: #a8b7cc;
+      font-weight: 500;
+    }
+    td:first-child {
+      overflow-wrap: anywhere;
+    }
+    td:last-child,
+    th:last-child {
+      text-align: right;
+    }
+    td:first-child {
+      font-family: ui-monospace, monospace;
+    }
+    .scroll {
+      max-height: 350px;
+      overflow: auto;
+    }
+    @media (max-width: 680px) {
+      .stats {
+        grid-template-columns: 1fr 1fr;
+      }
+      section,
+      .stats {
+        padding: 12px;
+      }
+      input {
+        width: 100%;
+      }
+      td,
+      th {
+        padding: 7px 4px;
+      }
+      body {
+        padding: 18px 3vw;
+      }
+      select {
+        width: 100%;
+      }
+    }
+  </style>
+  <header>
+    <strong><span style="color: #5de1c2">∿</span> Pulse</strong
+    ><span id="connection">Connecting</span
+    ><select id="batch" aria-label="Validation batch">
+      <option value="">Latest batch</option>
+    </select>
+  </header>
+  <main hidden id="main">
+    <div class="row">
+      <h1 id="title">Worktree validation</h1>
+      <span id="state"></span>
+    </div>
+    <div id="summary" class="sub"></div>
+    <div class="stats">
+      <div><label>Elapsed</label><b id="elapsed"></b></div>
+      <div><label>Jobs requested</label><b id="requested"></b></div>
+      <div><label>Executed</label><b id="executed"></b></div>
+      <div><label>Reused</label><b id="reused"></b></div>
+    </div>
+    <section>
+      <div class="row">
+        <h2>Worker timeline</h2>
+        <small id="lanes"></small>
+      </div>
+      <svg id="chart" role="img" aria-label="Execution slots over time"></svg>
+      <div id="info">Hover over a task for details. Colors distinguish worktrees.</div>
+    </section>
+    <section>
+      <div class="row">
+        <h2>Executed jobs</h2>
+        <input id="filter" aria-label="Filter jobs" placeholder="Filter by job or worktree" />
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Task</th>
+              <th>Worktree</th>
+              <th>Inputs</th>
+              <th>Result</th>
+              <th>Duration</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id),
+      colors = ['#62dac3', '#85acfe', '#e2b169', '#d394f7', '#f18e9f', '#99cb81'];
+    const put = (id, text) => ($(id).textContent = text);
+    const fmt = (ms) => (ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : ms + ' ms');
+    let historyRows = [],
+      previous = '';
+    const idOf = (b) => (b.archived ? 'archive' : 'live') + b.start;
+    function draw() {
+      const b = historyRows.find((x) => idOf(x) === $('batch').value) || historyRows[0];
+      if (!b) return;
+      $('main').hidden = false;
+      const ms = Math.max(1, (b.end ?? Date.now()) - b.start);
+      put('title', (b.archived ? 'Recorded benchmark' : 'Session') + ' · Batch ' + b.batch);
+      put('state', b.state);
+      $('state').style.color = ['Failed', 'Discarded'].includes(b.state) ? '#ff8d86' : '#61dfc8';
+      put(
+        'summary',
+        new Date(b.start).toLocaleString() +
+          '   ·   ' +
+          b.roots.length +
+          ' worktrees   ·   ' +
+          b.jobs.filter((j) => j.end == null).length +
+          ' running'
+      );
+      put('elapsed', fmt(ms));
+      put('requested', b.requested ?? '—');
+      put('executed', b.jobs.length);
+      put('reused', b.end && b.state !== 'Discarded' ? b.requested - b.jobs.length : '—');
+      const n = Math.max(1, ...b.jobs.map((j) => j.slot + 1));
+      put('lanes', n + ' peak concurrent jobs');
+      const svg = $('chart'),
+        w = Math.max(270, svg.clientWidth),
+        height = n * 13 + 36;
+      svg.setAttribute('viewBox', '0 0 ' + w + ' ' + height);
+      svg.replaceChildren();
+      function append(kind, attrs) {
+        const node = document.createElementNS('http://www.w3.org/2000/svg', kind);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+        svg.append(node);
+        return node;
+      }
+      for (let i = 0; i <= 4; i++) {
+        const x = (i * w) / 4;
+        append('line', { x1: x, y1: 22, x2: x, y2: height, stroke: '#394655' });
+        append('text', {
+          x,
+          y: 14,
+          fill: '#a5b8cd',
+          'text-anchor': i === 0 ? 'start' : i === 4 ? 'end' : 'middle',
+          'font-size': 11,
+        }).textContent = fmt(Math.round((i * ms) / 4));
+      }
+      const jobs = b.jobs.map((j) => ({ ...j, duration: j.ms ?? ms - j.start }));
+      for (const j of jobs) {
+        const color = j.ok === false ? '#ff685f' : colors[b.roots.indexOf(j.root) % 6];
+        const rect = append('rect', {
+          class: 'job',
+          x: (j.start * w) / ms,
+          y: 25 + 13 * j.slot,
+          width: Math.max(1, (((j.end ?? ms) - j.start) * w) / ms),
+          height: 10,
+          rx: 2,
+          fill: color,
+          opacity: j.end == null ? 0.6 : 1,
+        });
+        rect.onmouseenter = () => put('info', j.root + ' · ' + j.name + ' · ' + fmt(j.duration));
+      }
+      const query = $('filter').value.toLowerCase(),
+        body = $('rows');
+      body.replaceChildren();
+      for (const j of jobs.sort((a, b) => b.duration - a.duration)) {
+        if (!(j.name + ' ' + j.root).toLowerCase().includes(query)) continue;
+        const tr = document.createElement('tr');
+        for (const v of [
+          j.name,
+          j.root,
+          j.broad ? 'Full scope' : (j.files ?? 'Declared'),
+          j.end == null
+            ? 'Running'
+            : j.ok
+              ? j.skipped
+                ? 'Pass · ' + j.skipped + ' skipped'
+                : 'Pass'
+              : 'Fail',
+          fmt(j.duration),
+        ]) {
+          const td = document.createElement('td');
+          td.textContent = v;
+          tr.append(td);
+        }
+        body.append(tr);
+      }
+    }
+    async function tick() {
+      try {
+        const resp = await fetch('/activity', { cache: 'no-store' });
+        if (!resp.ok) throw Error();
+        const text = await resp.text();
+        if (text !== previous) {
+          previous = text;
+          historyRows = JSON.parse(text);
+          const select = $('batch'),
+            selected = select.value;
+          select.replaceChildren(new Option('Latest batch', ''));
+          for (const b of historyRows)
+            select.add(
+              new Option(
+                (b.archived ? 'Recorded' : 'Live') +
+                  ' · ' +
+                  new Date(b.start).toLocaleTimeString() +
+                  ' · ' +
+                  b.roots.length +
+                  ' trees · ' +
+                  b.state,
+                idOf(b)
+              )
+            );
+          select.value = selected;
+          draw();
+        } else if (!historyRows[0]?.end) draw();
+        put('connection', historyRows.length ? '● Connected' : '● Waiting for work');
+      } catch {
+        put('connection', 'Disconnected');
+      }
+      setTimeout(tick, 1000);
+    }
+    $('batch').onchange = draw;
+    $('filter').oninput = draw;
+    window.onresize = draw;
+    tick();
+  </script>
+</html>

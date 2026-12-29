@@ -1,0 +1,113 @@
+# Pulse
+
+**Run overlapping checks once across Git worktrees.** Pulse is an experimental local service for developers and coding agents using Node.js, TypeScript and esbuild.
+
+## The goal
+
+Six agents can change six different files and still spend most of their time running the same tests. Pulse aims to make the cost of validating those branches track **how much code actually differs**.
+
+The first milestone is one machine, one worker budget and a result each agent can verify. Pulse discovers tests, follows their dependencies and runs matching jobs once when you opt into reuse. Every agent gets a report showing which checks ran, which results came from another checkout and how to force a clean run.
+
+The next goal is to explain each rerun with the exact file change that caused it. Today the dashboard shows the worktree, input count, timing and result. Dynamic dependencies can still trigger a wider rerun.
+
+[Try the demo](#try-the-demo) · [Configure your project](#configure-your-project) · [Read the benchmarks](bench/six/README.md) · [MIT license](LICENSE)
+
+![Pulse dashboard showing 451 executed jobs and 617 reused results across six GraphQL.js worktrees](docs/timeline.png)
+
+*Six GraphQL.js worktrees requested 1,068 test files after an edit in each checkout. Pulse ran 451 and reused 617 results. Colors identify worktrees. Each row represents one concurrent job slot.*
+
+## Where it helps
+
+In that GraphQL.js trial, all six clients finished in **5.79 seconds with Pulse** and **9.77 seconds with independent Node runs**. In Commander.js, the edits affected all 654 requested jobs. Pulse took 2.23 seconds against Node’s 2.07 seconds.
+
+| Six clients, one source edit each | Independent Node | Pulse | Jobs reused |
+| --- | ---: | ---: | ---: |
+| GraphQL.js | 9.77 s | 5.79 s | 617 / 1,068 |
+| Commander.js | 2.07 s | 2.23 s | 0 / 654 |
+| fast-json-stringify | 4.18 s | 3.71 s | 10 / 450 |
+| Private simulation suite with builds | 126.80 s | 10.05 s | 856 / 978 |
+
+These are individual measurements on one workstation with controlled source edits and an already running service. The speedup depends on the dependency graph. [See the cold runs, unchanged repeats, limitations and reproduction steps.](bench/six/README.md)
+
+## Try the demo
+
+Tested on Linux x86-64 with [Blood](https://github.com/anomalyco/blood) 0.0.25 and Node.js 26.15.1. Put both on your `PATH`. Keep the binary beside `runtime/`.
+
+```sh
+git clone https://github.com/tkh44/pulse.git
+cd pulse
+npm ci --ignore-scripts
+blood build --release pulse.main -o ./pulse
+npm run demo
+```
+
+The [demo](examples/demo.cjs) starts a private session, changes one module in a temporary checkout and cleans up on exit. It checks the following results.
+
+```text
+Two identical checkouts — 2 executed, 2 reused
+One price edit in beta — 1 executed, 3 reused
+No further edits — 0 executed, 4 reused
+```
+
+## Configure your project
+
+Create `pulse.config.json` in the Pulse checkout. Replace the two roots and point `scope` at the directories containing all relevant source files, fixtures and tests. Start with trusted, deterministic `node:test` projects. For cross-worktree reuse, both checkouts must resolve the same immutable `node_modules` installation. Separate installs have separate cache identities.
+
+```json
+{
+  "roots": ["/work/app", "/work/app-feature"],
+  "slots": 6,
+  "suite": {
+    "scope": ["src", "test"],
+    "patterns": ["test/**/*.test.js", "test/**/*.test.ts"],
+    "reuse": true
+  },
+  "monitor": { "port": 4788 },
+  "trace": "activity.ndjson"
+}
+```
+
+Start the service in one terminal.
+
+```sh
+./pulse serve pulse.config.json
+```
+
+In another terminal, run the client from a registered checkout root. Substitute the actual location of your Pulse binary.
+
+```sh
+export PATH="/path/to/pulse:$PATH"
+cd /work/app-feature
+pulse run
+pulse run test/parser.test.js --json
+pulse run --fresh
+pulse status
+```
+
+Open [the local dashboard](http://127.0.0.1:4788/) to inspect the last 16 batches. Select a batch and filter the slowest jobs by file or worktree. The dashboard timer measures service activity. Benchmark times include the client round trip.
+
+![Executed jobs in GraphQL.js sorted by duration, with the checkout, input count and result for each file](docs/jobs.png)
+
+## What an agent can rely on
+
+- **A shared pass has an origin.** `pulse run --json` includes each job’s mode, source checkout, input key, duration and test names or artifact digest. `cached` indicates a prior pass from this checkout. `shared` indicates a pass from another checkout.
+- **Failures stay local.** If a matching job fails, Pulse runs the other checkout’s copy independently. Failed results never enter the cache. A detected input change during validation discards the batch.
+- **Fresh runs are explicit.** `--rerun` bypasses saved results and allows warm workers. `--fresh` also bypasses warm workers and incremental build contexts. `pulse clear` removes session results, workers and temporary bundles. `pulse stop` ends the service.
+- **The service runs trusted code with your permissions.** It uses a private Unix socket and an optional loopback dashboard. Keep traces private because they contain local paths and input hashes.
+- **Reuse depends on complete inputs.** Static analysis cannot see every filesystem access, loader, environment variable, network call or clock dependency. Keep required CI and release checks in place, and restart after changes to installed dependencies or the service environment.
+
+[Configuration and execution details](docs/configuration.md) cover the dependency graph, named tasks, warm CommonJS workers, esbuild bundles and trace replay.
+
+## Development
+
+The [Blood daemon](src/main.blood) accepts up to six overlapping clients per batch and maintains the result cache. The [Node host](runtime/host.cjs) builds the dependency graph and schedules jobs. Mutable workers and build contexts stay bound to their own checkout and task.
+
+```sh
+blood check
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood build --release pulse.main -o ./pulse
+npm test
+```
+
+[MIT](LICENSE)
