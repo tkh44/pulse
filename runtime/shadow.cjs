@@ -71,7 +71,16 @@ function createShadow(cfg, emit) {
           counters.dropped++;
           continue;
         }
-        samples.push({ id, batch, root: j.root, name: j.name, key: j.key, t: j.t, expected });
+        samples.push({
+          id,
+          batch,
+          root: j.root,
+          name: j.name,
+          key: j.key,
+          t: j.t,
+          runtimeInputs: j.runtimeInputs,
+          expected,
+        });
       }
     // Randomize admission so a full queue doesn't always favor the first root.
     for (let i = samples.length - 1; i > 0; i--) {
@@ -87,7 +96,7 @@ function createShadow(cfg, emit) {
     }
     emit('shadow-queue', { batch, shadow: status() });
   }
-  function stable({ root, name, key }) {
+  function stable({ root, name, key, runtimeInputs }) {
     if (!worker) {
       worker = new Worker(require.resolve('./shadow-scan.cjs'), { workerData: cfg.suite });
       worker.on('error', (e) => console.error('Pulse shadow scanner error · ' + e.message));
@@ -106,7 +115,7 @@ function createShadow(cfg, emit) {
       const failed = () => done(false);
       scanner.once('message', done);
       scanner.once('exit', failed);
-      scanner.postMessage({ root, name, key });
+      scanner.postMessage({ root, name, key, runtimeInputs });
     });
   }
   function schedule(delay = 30) {

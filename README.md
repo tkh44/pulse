@@ -18,7 +18,13 @@ Run `pulse run --explain` to see which inputs changed or which checkout supplied
 
 ## Where it helps
 
-In that GraphQL.js trial, all six clients finished in **5.79 seconds with Pulse** and **9.77 seconds with independent Node runs**. In Commander.js, the edits affected all 654 requested jobs. Pulse took 2.23 seconds against Node’s 2.07 seconds.
+With runtime input tracking and 2% shadow sampling, six GraphQL.js clients finished in **6.15 seconds** after six edits. Independent Node runs took **9.86 seconds**. Pulse ran 469 of 1,068 files and reused 599. Unchanged requests took a median **359 ms**, with 30 files rerun each time. [See the verification details and tradeoffs.](docs/testing.md#runtime-input-tracking)
+
+### Earlier measurements
+
+The dashboard image and table below predate the stricter reuse checks. The private benchmark also overlaps builds and tests that the reference ran in sequence.
+
+In the original GraphQL.js trial, all six clients finished in **5.79 seconds with Pulse** and **9.77 seconds with independent Node runs**. In Commander.js, the edits affected all 654 requested jobs. Pulse took 2.23 seconds against Node’s 2.07 seconds.
 
 | Six clients, one source edit each | Independent Node | Pulse | Jobs reused |
 | --- | ---: | ---: | ---: |
@@ -102,7 +108,7 @@ Pulse returns the original result immediately. During idle time it checks sample
 
 ![Pulse dashboard showing 124 fresh matches across 6,424 eligible GraphQL.js results](docs/shadow.png)
 
-Six GraphQL.js clients finished unchanged runs in a median **29 ms** with 2% sampling and **26 ms** with it disabled. The 124 background checks took 10.74 seconds of additional work across seven batches. [Read the measurements](docs/testing.md#shadow-validation) and [configure sampling and quarantine](docs/configuration.md#shadow-validation).
+Before runtime input tracking, six GraphQL.js clients finished unchanged runs in a median **29 ms** with 2% sampling and **26 ms** with it disabled. The 124 background checks took 10.74 seconds of additional work across seven batches. [Read the measurements](docs/testing.md#shadow-validation) and [configure sampling and quarantine](docs/configuration.md#shadow-validation).
 
 ## What an agent can rely on
 

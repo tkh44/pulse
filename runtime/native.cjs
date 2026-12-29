@@ -175,10 +175,22 @@ function runChild(args, { cwd, env, signal, timeout, maxBuffer }) {
   });
 }
 
+function readObserved(file) {
+  try {
+    if (fs.statSync(file).size > 4 * 1024 * 1024) return null;
+    const paths = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (Array.isArray(paths) && paths.every((p) => typeof p === 'string' && path.isAbsolute(p))) {
+      return paths;
+    }
+  } catch {}
+  return null;
+}
+
 async function native(job, cfg, signal) {
   const { root, t } = job;
   const audit = t.kind === 'command';
   const tapFile = audit ? null : path.join(ensureTapDir(), process.pid + '-' + ++tapSeq + '.tap');
+  const report = job.trackReads === true && t.kind === 'native' ? tapFile + '.reads' : null;
   const args = audit
     ? [t.entry, ...(t.args || [])]
     : ['--test-reporter=tap', '--test-reporter-destination=' + tapFile, '--', t.entry];
@@ -187,6 +199,10 @@ async function native(job, cfg, signal) {
     // would override the TAP reporter in the new process.
     const env = { ...process.env, PWD: root };
     delete env.NODE_TEST_CONTEXT;
+    if (report) {
+      env.PULSE_NATIVE_READ_REPORT = report;
+      args.unshift('--require', require.resolve('./read-tracker.cjs'));
+    }
     const ran = await runChild(args, {
       cwd: root,
       signal,
@@ -217,13 +233,7 @@ async function native(job, cfg, signal) {
                 (ran.sig ? 'signal ' + ran.sig : 'exit code ' + ran.code);
       return {
         ok: false,
-        interrupted: !!(
-          ran.timedOut ||
-          ran.aborted ||
-          ran.overflow ||
-          ran.sig ||
-          ran.spawnError
-        ),
+        interrupted: !!(ran.timedOut || ran.aborted || ran.overflow || ran.sig || ran.spawnError),
         mode: 'process',
         detail: [reason.slice(0, 400), diag.slice(at, at + 1600), ran.stderr?.slice(-500)].join(
           '\n'
@@ -234,10 +244,7 @@ async function native(job, cfg, signal) {
     // C17: Match stock `node --test` on empty 0-test files. Node does not create
     // the TAP destination file when zero tests are registered, whereas an early
     // process.exit(0) inside a registered test creates an empty/incomplete file.
-    if (tap === null) {
-      return { ok: true, mode: 'process', tests: 0, skipped: 0, cases: [], omitted: [] };
-    }
-    const res = parse(tap);
+    const res = tap === null ? { tests: 0, skipped: 0, cases: [], omitted: [] } : parse(tap);
     // C16: Report real skipped/test counts when rejecting unexpected skips.
     const unexpected = res.omitted.find((name) => !cfg.suite.allowedSkips?.includes(name));
     if (unexpected !== undefined) {
@@ -249,6 +256,7 @@ async function native(job, cfg, signal) {
         detail: 'AssertionError [ERR_ASSERTION]: unexpected skip: ' + unexpected,
       };
     }
+    if (report) res.observed = readObserved(report);
     return { ok: true, mode: 'process', ...res };
   } catch (error) {
     return {
@@ -265,6 +273,7 @@ async function native(job, cfg, signal) {
     if (tapFile) {
       try {
         fs.rmSync(tapFile, { force: true });
+        if (report) fs.rmSync(report, { force: true });
       } catch {}
     }
   }

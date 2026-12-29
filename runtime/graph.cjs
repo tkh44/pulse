@@ -391,11 +391,7 @@ function createGraph(config) {
         const realRel = path.relative(root, real).split(path.sep).join('/');
         out.set(rel, {
           digest: sha(
-            JSON.stringify([
-              fs.readlinkSync(absolute),
-              realRel,
-              sha(fs.readFileSync(real)),
-            ])
+            JSON.stringify([fs.readlinkSync(absolute), realRel, sha(fs.readFileSync(real))])
           ),
           source: null,
           link: true,
@@ -520,9 +516,7 @@ function createGraph(config) {
       if (out.has(base + 'package.json')) {
         let main;
         try {
-          main = JSON.parse(
-            fs.readFileSync(path.join(root, base + 'package.json'), 'utf8')
-          ).main;
+          main = JSON.parse(fs.readFileSync(path.join(root, base + 'package.json'), 'utf8')).main;
         } catch {
           return null;
         }
@@ -595,6 +589,7 @@ function createGraph(config) {
       const info = parsed.get(key) ?? bounded(parsed, key, analyze(p, item.source));
       let opaque = info.dynamic || info.unsafe;
       let unresolved = info.unsafe;
+      let external = false;
       const near = nearestPkg(p);
       for (const ref of info.specs) {
         if (ref.startsWith('.')) {
@@ -618,6 +613,7 @@ function createGraph(config) {
           )
             opaque = true;
         } else if (ref.startsWith('#')) {
+          external = true;
           // C3: package.json #imports pointing outside scope disable reuse.
           opaque = true;
           if (!near.pkg || near.pkg.__invalid || !near.pkg.imports) {
@@ -648,8 +644,9 @@ function createGraph(config) {
                 : [];
             if (checkPackageTargetScope(active.dir, targets, children)) unresolved = true;
           }
-        } else if (ref.startsWith('data:') || ref === 'esbuild') {
-          opaque = true;
+        } else {
+          external = true;
+          if (ref.startsWith('data:') || ref === 'esbuild') opaque = true;
         }
       }
       // C12: literal fs path arguments (or anchored paths in opaque/fs files) escaping scope.
@@ -681,10 +678,14 @@ function createGraph(config) {
           else children.add(target);
         }
         opaque = unresolved = false;
+      } else if (info.dynamic) {
+        // A reviewed module can replace its own dynamic imports with
+        // declared inputs. Still trace any reachable package imports.
+        external = true;
       }
       // A missing local edge may live outside the configured scope. A
       // broader hash cannot prove that file is unchanged, so bypass reuse.
-      const result = { children, opaque, unresolved };
+      const result = { children, opaque, unresolved, external };
       edges.set(p, result);
       return result;
     }
@@ -703,7 +704,8 @@ function createGraph(config) {
       const reached = new Set(),
         todo = [t.entry, ...(t.imports || [])];
       let broad = todo.some((p) => !code.test(p) && !p.endsWith('.json')),
-        unresolved = false;
+        unresolved = false,
+        external = false;
       while (todo.length) {
         const p = todo.pop();
         if (reached.has(p)) continue;
@@ -712,6 +714,7 @@ function createGraph(config) {
         const next = adjacent(p);
         broad ||= !!(next.opaque || next.unresolved);
         unresolved ||= !!next.unresolved;
+        external ||= !!next.external;
         for (const dependency of next.children) todo.push(dependency);
       }
       const files = broad ? catalog : [...reached].sort();
@@ -735,6 +738,7 @@ function createGraph(config) {
         broad,
         isolated,
         unresolved,
+        trackReads: external && t.kind === 'native' && !unresolved && config.reuse === true,
         changes,
         shapeChanged: !!last && !sameShape,
         installChanged: !!last && prev.install !== install,
@@ -748,7 +752,9 @@ function createGraph(config) {
       digests,
       jobs: new Map(jobs.map((job) => [job.name, job])),
     });
-    return jobs;
+    // Pin this scan's file digests, even for cached plans. Runtime reads
+    // need the before-image of files outside the static import closure.
+    return jobs.map((job) => (job.trackReads ? { ...job, digests, install, changed } : job));
   }
   return {
     snapshot,

@@ -27,6 +27,7 @@ priv struct Request {
 priv struct Row {
     name: str,
     key: str = "",
+    plannedKey: str = "",
     mode: str = "",
     source: str = "",
     usable: bool = true,
@@ -133,7 +134,7 @@ priv fn cache_compact(mut cache: Cache) {
 priv fn store(mut state: State, row: Row) {
     if row.key.is_empty() { return }
     let ck = cache_key(row.name, row.key)
-    if !row.ok {
+    if !row.ok || !row.usable {
         let _ = state.cache.entries.remove(ck)
         return
     }
@@ -251,8 +252,11 @@ priv fn record(mut state: State, mut batch: Batch, ran: Report, failed_keys: Set
     state.hits += batch.result.rows.len()
     for i in 0..batch.todo.len() {
         let row = ran.rows[offset+i]
+        // A native job may discover additional inputs during execution.
+        // Validate its original plan, then store only the final content key.
         let expected = listed_keys.get_view_str(row.name)
-        if row.name != batch.todo[i] || !(expected is .Some(key) && key == row.key) {
+        let planned = if row.plannedKey.is_empty() { row.key.clone() } else { row.plannedKey.clone() }
+        if row.name != batch.todo[i] || !(expected is .Some(key) && key == planned) {
             fail std.sys.io(.Invalid, "mismatched job result")
         }
         if row.mode == "shared" { state.hits += 1 }
@@ -260,7 +264,7 @@ priv fn record(mut state: State, mut batch: Batch, ran: Report, failed_keys: Set
             state.executions += 1
             // A flaky or undeclared dependency can make matching jobs disagree.
             // Keep a failure from being overwritten by a pass in the same batch.
-            if !row.ok || !failed_keys.contains(row.key) {
+            if !row.ok || !row.usable || !failed_keys.contains(row.key) {
                 store(mut state, row)
             }
         }
@@ -290,7 +294,7 @@ priv fn execute_all(mut host: std.sys.IoChild, signals: std.sys.SignalWatcher, m
     let failed_keys: Set<str> = Set.new()
     if ran.code != 2 {
         for other in ran.rows {
-            if !other.ok && !other.key.is_empty() {
+            if (!other.ok || !other.usable) && !other.key.is_empty() {
                 let _ = failed_keys.insert(other.key.clone())
             }
         }

@@ -1,5 +1,7 @@
 # Six simultaneous worktrees
 
+The chart shows the original release. Current builds rerun more jobs when inputs cannot be verified. See [runtime input tracking](../../docs/testing.md#runtime-input-tracking) for newer figures.
+
 ![Time for all six clients to finish, grouped by project and scenario](comparison.svg)
 
 [Original measurements](results.json) · [Independent rerun of the public workloads](verification.json) · [Chart generator](chart.cjs)

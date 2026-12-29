@@ -24,6 +24,12 @@ The graph includes transitive file bytes, common manifests, Node version, the re
 
 Recognized filesystem access, indirect loaders, subprocesses and workers can widen a job to the entire scope. A literal relative import that Pulse cannot resolve in scope, an absolute path or a file URL disables reuse for the affected job. The file can still run. Check `--explain` and add missing input directories to `scope`. A reviewed `suite.extra` entry can replace that fallback with explicit additional inputs. Its key is the module path, and its value is an object with the reviewed source's `sha256` and an `inputs` array. Any change to that module disables the override.
 
+For discovered Node tests that import third-party packages or use unreviewed indirect loaders, Pulse also observes file reads during execution. A package might read a fixture relative to the working directory even when the test never imports it. Pulse adds the observed file paths and content hashes to the key and checks them in the receiving checkout before sharing. It scans again before returning a batch, including batches made up entirely of cache hits. Clearing the cache also drops the learned paths.
+
+The preload observes common public Node filesystem APIs and module loads. Missing paths, reads outside the snapshot and immutable installation, incomplete reports, and detected workers or child process modules prevent sharing. The trace records the number of extra inputs in `runtimeInputs` and flags unverifiable runs with `unsafeReads`. A reviewed override can supply the inputs of that module's indirect loader. Reachable explicit package imports still trigger observation.
+
+This is a content check for trusted, deterministic tests. It does not sandbox Node or cover every native call, path lookup, metadata change or read made by another process. Tests that only import built-ins and ordinary local files still rely on the declared scope and graph. Leave reuse off for tests that depend on untracked state.
+
 The graph cannot infer all custom loaders, aliases, dynamically constructed paths, network calls or environmental inputs. Transient changes reversed between snapshots can escape detection. Use `--fresh` for state-sensitive validation. Only share results between trusted checkouts with matching immutable dependencies.
 
 ## Understanding a rerun

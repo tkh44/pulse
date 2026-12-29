@@ -15,7 +15,7 @@ npm run soak -- --json local/soak.json
 - `npm run check` runs Blood checks, lint, uncached tests, a release build, the Node integration tests, the two-checkout demo and the short differential test.
 - `npm run stress` tests the existing binary with six clients over 12 rounds. Pass `-- --seed 42 --clients 8 --rounds 50 --json local/run.json` to change the workload and save a report.
 - `npm run soak` launches 24 clients per round for 64 rounds. The daemon accepts up to six per batch and the harness gives it eight execution slots. This tests queuing across batches.
-- GitHub Actions runs the [graph tests](../test/invalidation.test.cjs) on Node 26, including 96 comparisons against independently rebuilt graphs. The full local checks require Blood.
+- GitHub Actions runs the [graph tests](../test/invalidation.test.cjs) on Node 26, including 96 comparisons against independently rebuilt graphs. It also checks [runtime read observation](../test/read-tracker.test.cjs) in native test processes. The full local checks require Blood.
 
 ### Fault injection
 
@@ -39,6 +39,24 @@ The default seed was `2026` on Node 26.15.1. Each check is a single file verdict
 
 The initial release missed aliased `require`, `createRequire`, filesystem access through `process.getBuiltinModule` and an extensionless directory import next to a `.cjs` file. The larger run reused 10,461 results and covered 231 transitions from failing to clean checkouts. These are deliberately challenging fixtures. They cannot establish a real-world error rate or guarantee correct reuse on arbitrary projects.
 
+## Runtime input tracking
+
+The [package fixtures](../test/runtime-inputs.test.cjs) cover same-size changes in CommonJS and ESM, two checkouts in one cold batch, safe reuse after unrelated edits, an input changing mid-run and a check against a fresh shadow process. The [batch regression](../test/batch-recheck.test.cjs) edits an input while a second client joins an otherwise cached batch.
+
+On Node 26.15.1, the 24-client soak with 2% sampling matched all 14,932 reference verdicts, including 1,199 intentional failures. It reused 10,461 results. All 210 sampled checks matched, with none dropped or inconclusive.
+
+For the [pinned GraphQL.js revision](../bench/six/README.md#selections-and-checks) we ran six worktrees with the same 24 slots and 2% shadow sampling. Every checkout matched the recorded Node reference for 3,539 cases. Foreground timings exclude the subsequent background drain.
+
+| Phase | Independent Node | Pulse | Executed / requested | Drain |
+| --- | ---: | ---: | ---: | ---: |
+| Cold | 9,808 ms | 7,813 ms | 616 / 1,068 | 905 ms |
+| Unchanged, median of three | 9,808 ms | 359 ms | 30 / 1,068 | 1,705 ms |
+| Six edits | 9,857 ms | 6,146 ms | 469 / 1,068 | 1,707 ms |
+
+Unchanged requests took 367, 357 and 359 ms. All 87 background checks matched. This was one session with previously recorded Node baselines. Five files per checkout required independent runs even with unchanged inputs. The effect can be much larger in projects with runtime code generation. The planner disabled reuse for 73 of 75 fast-json-stringify files because of reachable `Function` constructors. The earlier timings below predate these restrictions.
+
+The private simulation benchmark also regressed. In a single six-worktree trial the unchanged phase took 26.43 seconds, up from 4.17 seconds in a previous shadow run. Six serial executions of one isolated test accounted for 21.41 seconds of the new result. Pulse could no longer verify enough inputs to share that test safely. The six-edit phase took 29.60 seconds, up from 9.91 seconds. The recorded independent reference took 126.80 seconds with a different scheduling order. Test identities, skips, deterministic simulation outputs and both build digests matched. All 46 background checks matched across the three phases.
+
 ## Comparing two builds
 
 Build each binary in its own checkout with its own adjacent `runtime/` and installed dependencies. Follow the [six-worktree instructions](../bench/six/README.md#reproduce-the-public-runs) to prepare public projects and independent Node references. Then run the following from the candidate checkout.
@@ -49,7 +67,7 @@ node bench/stress.cjs --json local/after.json
 node bench/six/compare.cjs /path/to/previous/pulse
 ```
 
-The first command should exit with a failure on the initial release. The comparison uses the same project profiles for both binaries. It alternates build order over three rounds and collects seven unchanged repeats per session. It verifies the reports against recorded Node cases, counts and skips, checks that unchanged runs execute no files, and writes `local/six/comparison.json`. Use `--summarize` in place of the binary path to recheck an existing run. The comparison replaces the six numbered benchmark output directories for each project. Preserve prior raw reports separately if needed.
+The first command should exit with a failure on the initial release. The comparison uses the same project profiles for both binaries. It alternates build order over three rounds and collects seven unchanged repeats per session. It verifies the reports against recorded Node cases, counts and skips, records execution counts for each phase under `executed`, and writes `local/six/comparison.json`. Use `--summarize` in place of the binary path to recheck an existing run. The comparison replaces the six numbered benchmark output directories for each project. Preserve prior raw reports separately if needed.
 
 ## Results on one workstation
 

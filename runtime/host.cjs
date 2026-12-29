@@ -17,6 +17,7 @@ assert(Number.isInteger(maxWorkers) && maxWorkers >= slots && maxWorkers <= 64);
 const tasks = cfg.tasks ?? {};
 const graph = cfg.suite ? require('./graph.cjs').createGraph(cfg.suite) : null;
 const { native, killAll: killAllNative } = require('./native.cjs');
+const reads = require('./inputs.cjs').runtimeInputs();
 const audit = cfg.shadow == null ? null : require('./shadow.cjs');
 let shadow = audit?.createShadow(cfg, emit);
 assert(Object.keys(tasks).length || graph);
@@ -397,16 +398,12 @@ async function bundle(job, fresh) {
   }
   let result;
   try {
-    result = await withTimeout(
-      ctx ? ctx.engine.rebuild() : esbuild.build(opts),
-      timeoutMs,
-      () => {
-        if (ctx) {
-          contexts.delete(id);
-          ctx.engine.dispose().catch(() => {});
-        }
+    result = await withTimeout(ctx ? ctx.engine.rebuild() : esbuild.build(opts), timeoutMs, () => {
+      if (ctx) {
+        contexts.delete(id);
+        ctx.engine.dispose().catch(() => {});
       }
-    );
+    });
   } catch (e) {
     if (ctx) {
       contexts.delete(id);
@@ -533,9 +530,10 @@ async function execute(msg) {
       const identity =
         job.key ||
         (job.isolated && !job.unresolved && cfg.suite?.reuse === true ? job.version : '');
-      if (identity && unique.has(identity)) duplicates.set(job, unique.get(identity));
+      if (!job.independent && identity && unique.has(identity))
+        duplicates.set(job, unique.get(identity));
       else {
-        unique.set(identity, job);
+        if (!job.independent && identity) unique.set(identity, job);
         queue.push(job);
       }
     }
@@ -574,6 +572,7 @@ async function execute(msg) {
         } catch (e) {
           result = { ok: false, mode: 'error', detail: String(e.stack || e).slice(0, 2400) };
         }
+        reads.finish(j, result);
         const ms = duration(start);
         if (result.ok) history.set(j.name, ms);
         if (shadow && j.t.kind === 'native' && j.key && result.ok)
@@ -583,6 +582,8 @@ async function execute(msg) {
           name: j.name,
           ms,
           ok: result.ok,
+          runtimeInputs: j.runtimeInputs?.length,
+          unsafeReads: j.unsafeReads,
           tests: result.tests,
           skipped: result.skipped,
         });
@@ -609,23 +610,23 @@ async function execute(msg) {
     await runQueue();
     for (const [copy, original] of duplicates) {
       const row = rows.get(original);
-      if (row.ok)
+      if (row.ok && reads.canShare(original, copy))
         rows.set(copy, { ...row, mode: 'shared', ms: 0, reason: 'same inputs in this batch' });
       else {
-        copy.reason = 'matching job failed in another worktree';
+        copy.reason = row.ok
+          ? 'runtime inputs differ or could not be verified'
+          : 'matching job failed in another worktree';
         queue.push(copy);
       }
     }
     if (queue.length) await runQueue();
-    // Skip redundant post-execution disk walk when nothing executed (all reused/cached).
-    if (pending.length) {
-      for (const { root, names, jobs } of batches) {
-        const after = snapshot(root, names);
-        if (after.length !== jobs.length || after.some((j, i) => j.version !== jobs[i].version)) {
-          await reset();
-          emit('error', { message: 'inputs changed' });
-          return { code: 2, message: 'Inputs changed during validation. Results discarded, retry.' };
-        }
+    // A cached pass can change while other clients are still joining the batch.
+    for (const { root, names, jobs } of batches) {
+      const after = snapshot(root, names);
+      if (after.length !== jobs.length || after.some((j, i) => !reads.unchanged(jobs[i], j))) {
+        await reset();
+        emit('error', { message: 'inputs changed' });
+        return { code: 2, message: 'Inputs changed during validation. Results discarded, retry.' };
       }
     }
     shadow?.offer(batches, rows, msg.proofs, sequence);
@@ -704,6 +705,7 @@ async function dispatch(msg) {
       emit('shadow-reset', { shadow: shadow.status() });
     }
     await reset();
+    reads.clear();
     written.clear();
     for (const p of fs.readdirSync(outputs)) fs.unlinkSync(path.join(outputs, p));
     return { message: 'cache and workers cleared' };
@@ -716,6 +718,7 @@ async function dispatch(msg) {
     const names = msg.tasks.length ? msg.tasks : (cfg.defaults ?? []);
     assert(names.length === new Set(names).size, 'empty or duplicate task selection');
     const jobs = snapshot(msg.root, names).map((job) => {
+      job = reads.plan(job);
       if (shadow?.quarantined(job.name)) job = { ...job, key: '', quarantined: true };
       return { ...job, reason: explain(job, msg) };
     });
