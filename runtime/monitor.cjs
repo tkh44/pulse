@@ -5,7 +5,45 @@ const http = require('node:http'),
 function monitor({ port, replay }) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw Error('invalid dashboard port');
   const history = [];
+  const rootLabels = new Map();
   let current;
+  function disambiguate(fullPath, used) {
+    const parts = fullPath.split(path.sep).filter(Boolean);
+    for (let depth = 2; depth <= parts.length; depth++) {
+      const candidate = parts.slice(-depth).join('/');
+      if (!used.has(candidate)) return candidate;
+    }
+    let i = 2;
+    const base = path.basename(fullPath);
+    while (used.has(base + '#' + i)) i++;
+    return base + '#' + i;
+  }
+  function labelFor(fullPath) {
+    if (!fullPath) return '';
+    if (rootLabels.has(fullPath)) return rootLabels.get(fullPath);
+    const base = path.basename(fullPath);
+    const used = new Set(rootLabels.values());
+    if (!used.has(base)) {
+      rootLabels.set(fullPath, base);
+      return base;
+    }
+    for (const [otherPath, otherLabel] of rootLabels) {
+      if (otherLabel === base) {
+        const next = disambiguate(otherPath, used);
+        rootLabels.set(otherPath, next);
+        used.add(next);
+        for (const batch of history) {
+          batch.roots = batch.roots.map((r) => (r === base ? next : r));
+          for (const j of batch.jobs) if (j.root === base) j.root = next;
+          if (batch.lastCheck?.root === base) batch.lastCheck.root = next;
+        }
+        break;
+      }
+    }
+    const label = disambiguate(fullPath, new Set(rootLabels.values()));
+    rootLabels.set(fullPath, label);
+    return label;
+  }
   function event(e, archived = false) {
     // Background events can arrive after a newer batch has completed.
     // Keep them out of the foreground timeline and omit absolute paths.
@@ -17,7 +55,7 @@ function monitor({ port, replay }) {
       if (e.event === 'shadow-end' && e.outcome !== 'deferred') {
         current.lastCheck = {
           name: e.name,
-          root: path.basename(e.root),
+          root: labelFor(e.root),
           ms: e.ms,
           outcome: e.outcome,
           reason: e.reason,
@@ -31,7 +69,7 @@ function monitor({ port, replay }) {
       if (history.length > 16) history.pop();
     }
     const b = current;
-    const root = e.root ? path.basename(e.root) : '';
+    const root = labelFor(e.root);
     if (e.event === 'scan') b.roots.push(root);
     if (e.event === 'schedule')
       Object.assign(b, {
@@ -71,8 +109,12 @@ function monitor({ port, replay }) {
     }
   }
   if (replay)
-    for (const line of fs.readFileSync(replay, 'utf8').trim().split('\n'))
-      if (line) event(JSON.parse(line), true);
+    for (const line of fs.readFileSync(replay, 'utf8').trim().split('\n')) {
+      if (!line) continue;
+      try {
+        event(JSON.parse(line), true);
+      } catch {}
+    }
   const page = fs.readFileSync(path.join(__dirname, 'monitor.html'));
   const server = http.createServer((req, res) => {
     if (
@@ -94,13 +136,18 @@ function monitor({ port, replay }) {
     });
     res.end(data ? JSON.stringify(history) : page);
   });
+  server.on('error', (err) => {
+    console.error('Pulse dashboard unavailable · ' + (err.code || err.message));
+  });
   server.listen(port, '127.0.0.1');
   server.unref();
   return {
     event,
     close() {
-      server.close();
-      server.closeAllConnections();
+      try {
+        server.close();
+        server.closeAllConnections();
+      } catch {}
     },
   };
 }

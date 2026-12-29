@@ -1,12 +1,14 @@
 namespace pulse
 
 test "distinguish cross-tree hits and forced runs" {
-    let saved = Row { name: "one", key: "version", ok: true, source: "/a" }
-    let state = State { cache: [saved.clone()] }
+    let saved = Row { name: "one", key: "version", ok: true, source: "/a", proof: "p1" }
+    let state = State {}
+    store(mut state, saved)
     let out = Report {}
     let req = Request { action: "run", root: "/b" }
     assert plan(req, [saved.clone()], state, mut out).is_empty()
     assert out.rows[0].mode == "shared"
+    assert out.rows[0].proof == "p1"
     req.root = "/a"
     assert plan(req, [saved.clone()], state, mut out).is_empty()
     assert out.rows[1].mode == "cached"
@@ -19,7 +21,8 @@ test "distinguish cross-tree hits and forced runs" {
 
 test "missing artifact or different input forces execution" {
     let saved = Row { name: "one", key: "version", ok: true }
-    let state = State { cache: [saved] }
+    let state = State {}
+    store(mut state, saved)
     let req = Request { action: "run" }
     let out = Report {}
     let rows: Vec<Row> = [
@@ -30,4 +33,81 @@ test "missing artifact or different input forces execution" {
     ]
     assert plan(req, rows, state, mut out).len() == 4
     assert out.rows.is_empty()
+}
+
+test "cache_key prevents delimiter collisions" {
+    assert cache_key("a:b", "c") != cache_key("a", "b:c")
+    assert cache_key("bundle:api", "k1") != cache_key("bundle", "api:k1")
+}
+
+test "bounded FIFO cache evicts oldest and refreshes updated keys" {
+    let state = State { cache: Cache { limit: 3 } }
+    store(mut state, Row { name: "t1", key: "k1", ok: true, source: "/a" })
+    store(mut state, Row { name: "t2", key: "k2", ok: true, source: "/a" })
+    store(mut state, Row { name: "t3", key: "k3", ok: true, source: "/a" })
+    assert state.cache.entries.len() == 3
+    // Re-inserting t1 refreshes its recency so t2 becomes the oldest live entry.
+    store(mut state, Row { name: "t1", key: "k1", ok: true, source: "/b" })
+    assert state.cache.entries.len() == 3
+    store(mut state, Row { name: "t4", key: "k4", ok: true, source: "/a" })
+    assert state.cache.entries.len() == 3
+    let req = Request { action: "run", root: "/a" }
+    let out = Report {}
+    let pending = plan(req, [
+        Row { name: "t1", key: "k1" },
+        Row { name: "t2", key: "k2" },
+        Row { name: "t3", key: "k3" },
+        Row { name: "t4", key: "k4" },
+    ], state, mut out)
+    assert pending.len() == 1
+    assert pending[0] == "t2"
+    assert out.rows.len() == 3
+    assert out.rows[0].source == "/b"
+    assert out.rows[0].mode == "shared"
+}
+
+test "failed run evicts prior cached pass and compacts tombstones" {
+    let state = State { cache: Cache { limit: 2 } }
+    store(mut state, Row { name: "t1", key: "k1", ok: true, source: "/a" })
+    store(mut state, Row { name: "t2", key: "k2", ok: true, source: "/a" })
+    store(mut state, Row { name: "t1", key: "k1", ok: false, source: "/a" })
+    assert state.cache.entries.len() == 1
+    let req = Request { action: "run", root: "/a" }
+    let out = Report {}
+    let pending = plan(req, [
+        Row { name: "t1", key: "k1" },
+        Row { name: "t2", key: "k2" },
+    ], state, mut out)
+    assert pending.len() == 1
+    assert pending[0] == "t1"
+    // Repeated overwrites trigger compaction so order stays bounded.
+    for i in 0..20 {
+        store(mut state, Row { name: "t2", key: "k2", ok: true, source: "/r$i" })
+    }
+    assert state.cache.entries.len() == 1
+    assert state.cache.order.len() <= state.cache.limit * 2
+    cache_clear(mut state.cache)
+    assert state.cache.entries.is_empty()
+    assert state.cache.order.is_empty()
+}
+
+test "receive times out on stalled peer without deadlock" {
+    provide { std.sys.Host } {
+        let pair = try std.sys.Unix.pair()
+        assert pair is .Ok(_)
+        let .Ok((left, right)) = pair else { return }
+        defer std.sys.Net.close_quiet(move left)
+        defer std.sys.Net.close_quiet(move right)
+        let _ = try std.sys.Net.send(left, "{\"action\":\"status\"}")
+        let timed_out = try {
+            let _ = receive(right, MAX_REQUEST_BYTES, 30_000_000, .None)?
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+            Shutdown {} => false,
+        }
+        assert timed_out
+    }
 }

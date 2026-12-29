@@ -75,23 +75,81 @@ priv struct Report {
     executions: u64 = 0,
 }
 
+priv const CACHE_LIMIT: u64 = 16_384
+priv const MAX_REQUEST_BYTES: u64 = 65_536
+priv const MAX_RESPONSE_BYTES: u64 = 64_000_000
+priv const REQUEST_TIMEOUT_NS: u64 = 1_000_000_000
+priv const EXCHANGE_TIMEOUT_NS: u64 = 600_000_000_000
+priv const POLL_SLICE_NS: u64 = 50_000_000
+priv const LISTENER_TOKEN: u64 = 1
+priv const SIGNAL_TOKEN: u64 = 2
+
+@derive(Copy)
+priv struct Shutdown {}
+
+priv struct CacheEntry {
+    row: Row,
+    gen: u64,
+}
+
+priv struct QueueItem {
+    key: str,
+    gen: u64,
+}
+
+priv struct Cache {
+    entries: Map<str, CacheEntry> = Map.new(),
+    order: std.VecDeque<QueueItem> = std.VecDeque.new(),
+    next_gen: u64 = 0,
+    limit: u64 = CACHE_LIMIT,
+}
+
 priv struct State {
-    cache: Vec<Row> = [],
+    cache: Cache = Cache {},
     hits: u64 = 0,
     executions: u64 = 0,
 }
 
-priv fn store(mut state: State, row: Row) fails { NotFound } {
-    if row.key.is_empty() { return }
-    for i in 0..state.cache.len() {
-        if state.cache[i].key == row.key {
-            let _ = state.cache.remove(i)?
-            break
+priv fn cache_key(name: str, key: str) -> str {
+    "${name.len()}:$name:$key"
+}
+
+priv fn cache_clear(mut cache: Cache) {
+    cache.entries.clear()
+    cache.order.clear()
+    cache.next_gen = 0
+}
+
+priv fn cache_compact(mut cache: Cache) {
+    let kept = std.VecDeque.with_capacity<QueueItem>(cache.entries.len())
+    while cache.order.pop_front() is .Some(item) {
+        if cache.entries.get_view_str(item.key) is .Some(cur) && cur.gen == item.gen {
+            kept.push_back(move item)
         }
     }
-    if !row.ok { return }
-    if state.cache.len() >= 2048 { let _ = state.cache.remove(0)? }
-    state.cache.push(row.clone())
+    cache.order = move kept
+}
+
+priv fn store(mut state: State, row: Row) {
+    if row.key.is_empty() { return }
+    let ck = cache_key(row.name, row.key)
+    if !row.ok {
+        let _ = state.cache.entries.remove(ck)
+        return
+    }
+    state.cache.next_gen += 1
+    let gen = state.cache.next_gen
+    state.cache.entries.insert(ck.clone(), CacheEntry { row: row.clone(), gen: gen })
+    state.cache.order.push_back(QueueItem { key: move ck, gen: gen })
+    while state.cache.entries.len() > state.cache.limit {
+        let .Some(oldest) = state.cache.order.pop_front() else { break }
+        if state.cache.entries.get_view_str(oldest.key) is .Some(cur) && cur.gen == oldest.gen {
+            let _ = state.cache.entries.remove(oldest.key)
+        }
+    }
+    if state.cache.order.len() > state.cache.limit * 2 {
+        cache_compact(mut state.cache)
+    }
 }
 
 priv fn plan(request: Request, rows: Vec<Row>, state: State, mut out: Report) -> Vec<str> {
@@ -99,16 +157,14 @@ priv fn plan(request: Request, rows: Vec<Row>, state: State, mut out: Report) ->
     for row in rows {
         let found = false
         if row.usable && !request.fresh && !request.rerun && !row.key.is_empty() {
-            for saved in state.cache {
-                if saved.key == row.key && saved.name == row.name {
-                    let hit = saved.clone()
-                    hit.mode = if hit.source == request.root { "cached" } else { "shared" }
-                    hit.ms = 0
-                    hit.reason = "matching successful result"
-                    out.rows.push(move hit)
-                    found = true
-                    break
-                }
+            let ck = cache_key(row.name, row.key)
+            if state.cache.entries.get_view_str(ck) is .Some(saved) {
+                let hit = saved.row.clone()
+                hit.mode = if hit.source == request.root { "cached" } else { "shared" }
+                hit.ms = 0
+                hit.reason = "matching successful result"
+                out.rows.push(move hit)
+                found = true
             }
         }
         if !found { pending.push(row.name.clone()) }
@@ -116,18 +172,41 @@ priv fn plan(request: Request, rows: Vec<Row>, state: State, mut out: Report) ->
     move pending
 }
 
-priv fn exchange(mut host: std.sys.IoChild, msg: Request) -> Report needs { std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed } {
+priv fn has_token(events: Vec<std.sys.PollEvent>, raw: u64) -> bool {
+    events.any { ev => ev.token.raw == raw }
+}
+
+priv fn signaled(signals: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.try_recv(signals)?.is_some()
+}
+
+priv fn exchange(mut host: std.sys.IoChild, msg: Request, signals: std.sys.SignalWatcher) -> Report
+    needs { std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, std.Malformed, Shutdown } {
+    if signaled(signals)? { fail Shutdown {} }
     host.write_all("${std.json.encode(msg)}\n")?
     let buf = std.bytes.Bytes.new()
-    let until = std.sys.Clock.now() + 600_000_000_000
+    let until = std.sys.Clock.now() + EXCHANGE_TIMEOUT_NS
     loop {
+        if signaled(signals)? { fail Shutdown {} }
         let now = std.sys.Clock.now()
         if now >= until { fail std.sys.io(.TimedOut, "runtime") }
-        if host.read_stdout_within(mut buf, until - now)? == 0 {
+        let rem = until - now
+        let slice = if rem < POLL_SLICE_NS { rem } else { POLL_SLICE_NS }
+        let n = try {
+            host.read_stdout_within(mut buf, slice)?
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .TimedOut => continue,
+                _ => fail std.sys.IoError { kind: kind, path: path },
+            },
+        }
+        if n == 0 {
+            if signaled(signals)? { fail Shutdown {} }
             fail std.sys.io(.UnexpectedEof, "runtime")
         }
-        if buf.len() > 8_000_000 { fail std.sys.io(.Invalid, "oversize response") }
+        if buf.len() > MAX_RESPONSE_BYTES { fail std.sys.io(.Invalid, "oversize response") }
         if buf.view_of()[buf.len()-1] == '\n' { break }
     }
     let text = buf.to_str()?
@@ -143,10 +222,10 @@ priv struct Batch {
     todo: Vec<str> = [],
 }
 
-priv fn prepare(mut host: std.sys.IoChild, state: State, req: Request) -> Batch
-    needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn prepare(mut host: std.sys.IoChild, signals: std.sys.SignalWatcher, state: State, req: Request) -> Batch
+    needs { std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, std.Malformed, Shutdown } {
     let batch = Batch {}
-    batch.listed = exchange(mut host, req)?
+    batch.listed = exchange(mut host, req, signals)?
     if batch.listed.code != 0 {
         batch.result = batch.listed.clone()
         return move batch
@@ -157,18 +236,23 @@ priv fn prepare(mut host: std.sys.IoChild, state: State, req: Request) -> Batch
     move batch
 }
 
-priv fn record(mut state: State, mut batch: Batch, ran: Report, offset: u64)
-    fails { std.sys.IoError, NotFound } {
+priv fn record(mut state: State, mut batch: Batch, ran: Report, failed_keys: Set<str>, offset: u64)
+    fails { std.sys.IoError } {
     if batch.listed.code != 0 || batch.listed.rows.is_empty() { return }
     if ran.code == 2 {
-        state.cache.clear()
+        cache_clear(mut state.cache)
         batch.result = ran.clone()
         return
+    }
+    let listed_keys: Map<str, str> = Map.with_capacity(batch.listed.rows.len())
+    for item in batch.listed.rows {
+        listed_keys.insert(item.name.clone(), item.key.clone())
     }
     state.hits += batch.result.rows.len()
     for i in 0..batch.todo.len() {
         let row = ran.rows[offset+i]
-        if row.name != batch.todo[i] || !(batch.listed.rows.any { item => item.name == row.name && item.key == row.key }) {
+        let expected = listed_keys.get_view_str(row.name)
+        if row.name != batch.todo[i] || !(expected is .Some(key) && key == row.key) {
             fail std.sys.io(.Invalid, "mismatched job result")
         }
         if row.mode == "shared" { state.hits += 1 }
@@ -176,8 +260,8 @@ priv fn record(mut state: State, mut batch: Batch, ran: Report, offset: u64)
             state.executions += 1
             // A flaky or undeclared dependency can make matching jobs disagree.
             // Keep a failure from being overwritten by a pass in the same batch.
-            if !row.ok || !(ran.rows.any { other => !other.ok && other.key == row.key }) {
-                store(mut state, row)?
+            if !row.ok || !failed_keys.contains(row.key) {
+                store(mut state, row)
             }
         }
         if !row.ok { batch.result.code = 1 }
@@ -185,8 +269,8 @@ priv fn record(mut state: State, mut batch: Batch, ran: Report, offset: u64)
     }
 }
 
-priv fn execute_all(mut host: std.sys.IoChild, mut state: State, fresh: bool, mut batches: Vec<Batch>)
-    needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, NotFound } {
+priv fn execute_all(mut host: std.sys.IoChild, signals: std.sys.SignalWatcher, mut state: State, fresh: bool, mut batches: Vec<Batch>)
+    needs { std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, std.Malformed, Shutdown } {
     let request = Request { action: "execute", fresh: fresh }
     let count = 0u64
     for batch in batches {
@@ -199,13 +283,21 @@ priv fn execute_all(mut host: std.sys.IoChild, mut state: State, fresh: bool, mu
         }
         count += batch.todo.len()
     }
-    let ran = exchange(mut host, request)?
+    let ran = exchange(mut host, request, signals)?
     if ran.code != 2 && ran.rows.len() != count {
         fail std.sys.io(.Invalid, "incomplete job set")
     }
+    let failed_keys: Set<str> = Set.new()
+    if ran.code != 2 {
+        for other in ran.rows {
+            if !other.ok && !other.key.is_empty() {
+                let _ = failed_keys.insert(other.key.clone())
+            }
+        }
+    }
     let offset = 0u64
     for i in 0..batches.len() {
-        record(mut state, mut batches[i], ran, offset)?
+        record(mut state, mut batches[i], ran, failed_keys, offset)?
         batches[i].result.shadow = ran.shadow.clone()
         batches[i].result.paired = batches.len() > 1
         batches[i].result.clients = batches.len()
@@ -216,86 +308,215 @@ priv fn execute_all(mut host: std.sys.IoChild, mut state: State, fresh: bool, mu
 // Each stack frame owns one connection. The last arrival dispatches the whole batch.
 // A forced run, control command or repeat root is an ordering barrier.
 priv fn gather(listener: std.os.Fd, mut poller: std.sys.Poller, mut host: std.sys.IoChild,
-    mut state: State, mut batches: Vec<Batch>, mut roots: Vec<str>) -> bool
-    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, NotFound } {
+    signals: std.sys.SignalWatcher, mut state: State, mut batches: Vec<Batch>, mut roots: Vec<str>) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError, std.Malformed, Shutdown } {
+    if signaled(signals)? { fail Shutdown {} }
     let events: Vec<std.sys.PollEvent> = []
     if batches.len() >= 6 || std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0 {
-        execute_all(mut host, mut state, false, mut batches)?
+        execute_all(mut host, signals, mut state, false, mut batches)?
         return false
     }
-    let peer = std.sys.Unix.accept(listener)?
+    if has_token(events, SIGNAL_TOKEN) { fail Shutdown {} }
+    if !has_token(events, LISTENER_TOKEN) {
+        execute_all(mut host, signals, mut state, false, mut batches)?
+        return false
+    }
+    let peer = try {
+        std.sys.Unix.accept(listener)?
+    } catch {
+        std.sys.IoError { kind, path } => match kind {
+            .WouldBlock => {
+                execute_all(mut host, signals, mut state, false, mut batches)?
+                return false
+            },
+            _ => fail std.sys.IoError { kind: kind, path: path },
+        },
+    }
     defer std.sys.Net.close_quiet(move peer)
     let start = std.sys.Clock.now()
-    let req = request_from(peer) catch { _ => { std.sys.Stdio.eprintln("invalid client input"); Request { action: "invalid" } } }
+    let req = request_from(peer, signals) catch {
+        Shutdown {} => fail Shutdown {},
+        _ => { std.sys.Stdio.eprintln("invalid client input"); Request { action: "invalid" } },
+    }
     if req.action != "run" || req.fresh || req.rerun || roots.contains(req.root) {
-        execute_all(mut host, mut state, false, mut batches)?
-        let result = single(mut host, mut state, req)?
+        execute_all(mut host, signals, mut state, false, mut batches)?
+        let result = single(mut host, signals, mut state, req)?
         reply(peer, state, mut result, start)
         return req.action == "stop"
     }
     req.action = "append"
-    let next = prepare(mut host, state, req)?
+    let next = prepare(mut host, signals, state, req)?
     if next.listed.code != 0 {
         reply(peer, state, mut next.result, start)
-        execute_all(mut host, mut state, false, mut batches)?
+        execute_all(mut host, signals, mut state, false, mut batches)?
         return false
     }
     roots.push(req.root.clone())
     let i = batches.len()
     batches.push(move next)
-    let stop = gather(listener, mut poller, mut host, mut state, mut batches, mut roots)?
+    let stop = gather(listener, mut poller, mut host, signals, mut state, mut batches, mut roots)?
     reply(peer, state, mut batches[i].result, start)
     stop
 }
 
-priv fn single(mut host: std.sys.IoChild, mut state: State, req: Request) -> Report
-    needs { std.sys.Clock } fails { std.sys.IoError, std.Malformed, NotFound } {
+priv fn single(mut host: std.sys.IoChild, signals: std.sys.SignalWatcher, mut state: State, req: Request) -> Report
+    needs { std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, std.Malformed, Shutdown } {
     if req.action == "clear" {
         state = State {}
-        return exchange(mut host, req)?
+        return exchange(mut host, req, signals)?
     }
     if req.action == "stop" { return Report { message: "stopped" } }
-    if req.action == "status" || req.action == "shadow" { return exchange(mut host, req)? }
+    if req.action == "status" || req.action == "shadow" { return exchange(mut host, req, signals)? }
     if req.action != "run" { return Report { code: 2, message: "unknown action" } }
-    let a = prepare(mut host, state, req)?
+    let a = prepare(mut host, signals, state, req)?
     if a.listed.code != 0 { return a.result.clone() }
     let batches: Vec<Batch> = [a]
-    execute_all(mut host, mut state, req.fresh, mut batches)?
+    execute_all(mut host, signals, mut state, req.fresh, mut batches)?
     batches[0].result.clone()
 }
 
 priv fn reply(peer: std.os.Fd, state: State, mut rep: Report, start: u64)
     needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
     rep.elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
-    rep.entries = state.cache.len()
+    rep.entries = state.cache.entries.len()
     rep.hits = state.hits
     rep.executions = state.executions
     std.sys.Net.send(peer, "${std.json.encode(rep)}\n") catch { _ => std.sys.Stdio.eprintln("client disconnected") }
 }
 
-priv fn request_from(peer: std.os.Fd) -> Request needs { std.sys.Net }
-    fails { std.sys.IoError, std.Malformed } {
-    let text = receive(peer, 65536)?
+priv fn request_from(peer: std.os.Fd, signals: std.sys.SignalWatcher) -> Request
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, std.Malformed, Shutdown } {
+    if signaled(signals)? { fail Shutdown {} }
+    let text = receive(peer, MAX_REQUEST_BYTES, REQUEST_TIMEOUT_NS, std.sys.Signals.poll_fd(signals))?
     let req: Request = std.json.decode(text) catch { _ => fail std.sys.io(.Invalid, "bad request") }
     move req
 }
 
-priv fn receive(fd: std.os.Fd, limit: u64) -> str needs { std.sys.Net }
-    fails { std.sys.IoError, std.Malformed } {
-    let buf = std.bytes.Bytes.new()
-    while std.sys.Net.recv_upto(fd, mut buf, 65536)? > 0 {
-        if buf.len() > limit { fail std.sys.io(.Invalid, "oversize request") }
+priv fn drain_nonblocking(fd: std.os.Fd, mut buf: std.bytes.Bytes, limit: u64) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let more = try {
+            let n = std.sys.Net.recv_upto(fd, mut buf, 65536)?
+            if n == 0 { return true }
+            if buf.len() > limit { fail std.sys.io(.Invalid, "oversize request") }
+            true
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => false,
+                .Other { code } if code == std.os.EINTR => true,
+                _ => fail std.sys.IoError { kind: kind, path: path },
+            },
+        }
+        if !more { return false }
     }
-    buf.to_str()?
+}
+
+priv fn receive(fd: std.os.Fd, limit: u64, timeout_ns: u64, sig_fd: Option<std.os.BorrowedFd>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, Shutdown } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    defer { let _ = try std.sys.Net.set_nonblocking(fd, false) }
+    let buf = std.bytes.Bytes.new()
+    if drain_nonblocking(fd, mut buf, limit)? { return buf.to_str()? }
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    if sig_fd is .Some(sfd) {
+        std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
+    }
+    let until = std.sys.Clock.now() + timeout_ns
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.io(.TimedOut, "socket timeout") }
+        events.clear()
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(until - now))?
+        if ready == 0 {
+            if !poller.was_interrupted() || std.sys.Clock.now() >= until {
+                fail std.sys.io(.TimedOut, "socket timeout")
+            }
+            continue
+        }
+        if has_token(events, SIGNAL_TOKEN) { fail Shutdown {} }
+        if drain_nonblocking(fd, mut buf, limit)? { return buf.to_str()? }
+    }
+}
+
+priv fn shutdown_host(mut host: std.sys.IoChild, terminate: bool)
+    needs { std.sys.Process, std.sys.Stdio } {
+    host.close_stdin()
+    if terminate {
+        std.sys.Process.kill(host.pid().to_u64(), std.sys.Signal.Term.number()) catch {
+            std.os.Errno { code } => if code != std.os.ESRCH {
+                std.sys.Stdio.eprintln("host terminate signal failed: $code")
+            },
+        }
+    }
+    let _ = host.wait_within(3_000_000_000) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("host wait failed during shutdown")
+            .None
+        },
+    }
+}
+
+priv fn serve_loop(listener: std.os.Fd, mut poller: std.sys.Poller, mut host: std.sys.IoChild,
+    signals: std.sys.SignalWatcher, has_sig_fd: bool, mut state: State)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError, std.Malformed, Shutdown } {
+    let events: Vec<std.sys.PollEvent> = []
+    let wait_timeout: Option<u64> = if has_sig_fd { .None } else { .Some(POLL_SLICE_NS) }
+    loop {
+        if signaled(signals)? { fail Shutdown {} }
+        events.clear()
+        let ready = std.sys.Poll.wait(mut poller, mut events, wait_timeout)?
+        if ready == 0 { continue }
+        if has_token(events, SIGNAL_TOKEN) { fail Shutdown {} }
+        if !has_token(events, LISTENER_TOKEN) { continue }
+        let peer = try {
+            std.sys.Unix.accept(listener)?
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .WouldBlock => continue,
+                _ => fail std.sys.IoError { kind: kind, path: path },
+            },
+        }
+        defer std.sys.Net.close_quiet(move peer)
+        let start = std.sys.Clock.now()
+        let req = request_from(peer, signals) catch {
+            Shutdown {} => fail Shutdown {},
+            _ => { std.sys.Stdio.eprintln("invalid client input"); continue },
+        }
+        if req.action != "run" || req.fresh || req.rerun {
+            let rep = single(mut host, signals, mut state, req)?
+            reply(peer, state, mut rep, start)
+            if req.action == "stop" { break }
+            continue
+        }
+        let a = prepare(mut host, signals, state, req)?
+        if a.listed.code != 0 {
+            reply(peer, state, mut a.result, start)
+            continue
+        }
+        let batches: Vec<Batch> = [a]
+        let roots: Vec<str> = [req.root.clone()]
+        let stop = gather(listener, mut poller, mut host, signals, mut state, mut batches, mut roots)?
+        reply(peer, state, mut batches[0].result, start)
+        if stop { break }
+    }
 }
 
 priv fn serve(path: str, config: str) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
     fails { std.sys.IoError, std.Malformed, NotFound } {
-    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    let lock_path = "$path.lock"
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 384u32)?
     defer std.sys.Fs.close(move lock) catch { _ => std.sys.Stdio.eprintln("lock closed with error") }
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    std.sys.set_file_mode(lock, 384u32)?
+    defer { let _ = try std.sys.Fs.remove(lock_path) }
     if std.sys.Fs.exists(path)? {
         if !(std.sys.Fs.lstat(path)?.kind is .Other) { fail std.sys.io(.Invalid, path) }
         std.sys.Fs.remove(path)?
@@ -308,45 +529,47 @@ priv fn serve(path: str, config: str) -> u8
     opts.stderr = .Inherit
     let host = std.sys.spawn_io(cmd, opts)?
     defer host.abort()
-    let ready = exchange(mut host, Request { action: "status" })?
-    if ready.code != 0 { std.sys.Stdio.eprintln(ready.message); return 2 }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let ready = exchange(mut host, Request { action: "status" }, signals) catch {
+        Shutdown {} => {
+            shutdown_host(mut host, true)
+            return 0
+        },
+        _ => ?,
+    }
+    if ready.code != 0 {
+        std.sys.Stdio.eprintln(ready.message)
+        shutdown_host(mut host, false)
+        return 2
+    }
     let listener = std.sys.Unix.listen_with_mode(path, 32, 384u32)?
     defer std.sys.Net.close_quiet(move listener)
     defer { let _ = try std.sys.Fs.remove(path) }
+    std.sys.Net.set_nonblocking(listener, true)?
     std.sys.Stdio.eprintln("Pulse · $path · ${ready.message}")
     let state = State {}
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    loop {
-        let peer = std.sys.Unix.accept(listener)?
-        defer std.sys.Net.close_quiet(move peer)
-        let start = std.sys.Clock.now()
-        let req = request_from(peer) catch { _ => { std.sys.Stdio.eprintln("invalid client input"); continue } }
-        if req.action != "run" || req.fresh || req.rerun {
-            let rep = single(mut host, mut state, req)?
-            reply(peer, state, mut rep, start)
-            if req.action == "stop" { break }
-            continue
-        }
-        let a = prepare(mut host, state, req)?
-        if a.listed.code != 0 {
-            reply(peer, state, mut a.result, start)
-            continue
-        }
-        let batches: Vec<Batch> = [a]
-        let roots: Vec<str> = [req.root.clone()]
-        let stop = gather(listener, mut poller, mut host, mut state, mut batches, mut roots)?
-        reply(peer, state, mut batches[0].result, start)
-        if stop { break }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))?
+    let sig_fd = std.sys.Signals.poll_fd(signals)
+    let has_sig_fd = sig_fd.is_some()
+    if sig_fd is .Some(sfd) {
+        std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable))?
     }
-    host.close_stdin()
-    let _ = host.wait_within(3_000_000_000)?
+    let terminated = try {
+        serve_loop(listener, mut poller, mut host, signals, has_sig_fd, mut state)?
+        false
+    } catch {
+        Shutdown {} => true,
+        _ => ?,
+    }
+    shutdown_host(mut host, terminated)
     0
 }
 
 priv fn drive() -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Signals }
     fails { std.sys.IoError, std.Malformed, NotFound } {
     let args = std.os.args()
     if args.is_empty() || args.contains("--help") { std.sys.Stdio.write_out("$HELP\n")?; return 0 }
@@ -368,13 +591,16 @@ priv fn drive() -> u8
         else if arg.starts_with("-") || req.action != "run" { std.sys.Stdio.eprintln(HELP); return 2 }
         else { req.tasks.push(arg.clone()) }
     }
-    let deadline = std.sys.Clock.now() + 600_000_000_000
+    let deadline = std.sys.Clock.now() + EXCHANGE_TIMEOUT_NS
     loop {
         let conn = std.sys.Unix.connect(path)?
         defer std.sys.Net.close_quiet(move conn)
         std.sys.Net.send(conn, std.json.encode(req))?
         std.sys.Net.shutdown_write(conn)?
-        let text = receive(conn, 10_000_000)?
+        let text = receive(conn, MAX_RESPONSE_BYTES, EXCHANGE_TIMEOUT_NS, .None) catch {
+            Shutdown {} => return 0,
+            _ => ?,
+        }
         let rep: Report = std.json.decode(text) catch { _ => fail std.sys.io(.Invalid, "service disconnected") }
         if wait && (rep.shadow.pending > 0 || rep.shadow.running > 0) && std.sys.Clock.now() < deadline {
             std.sys.Clock.sleep(std.time.millis(100))
