@@ -42,7 +42,7 @@ Tested on Linux x86-64 with [Blood](https://github.com/anomalyco/blood) 0.0.25 a
 ```sh
 git clone https://github.com/tkh44/pulse.git
 cd pulse
-npm ci --ignore-scripts
+npm ci --omit=dev --ignore-scripts
 blood build --release pulse.main -o ./pulse
 npm run demo
 ```
@@ -124,7 +124,10 @@ Before runtime input tracking, six GraphQL.js clients finished unchanged runs in
 
 The [Blood daemon](src/main.blood) accepts up to six overlapping clients per batch and maintains the result cache. The [Node host](runtime/host.cjs) builds the dependency graph and schedules jobs. Mutable workers and build contexts stay bound to their own checkout and task.
 
+Install development dependencies for Oxfmt, Oxlint and Vitest. Use `npm run format` to format JavaScript and TypeScript. The full check verifies formatting without editing files and runs both Vitest unit tests and Node integration tests.
+
 ```sh
+npm ci --ignore-scripts
 npm run check
 npm run soak -- --json local/soak.json
 ```

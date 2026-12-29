@@ -265,7 +265,7 @@ async function main() {
     fs.mkdirSync(path.dirname(values.json), { recursive: true });
     fs.writeFileSync(values.json, JSON.stringify(report, null, 2) + '\n');
   }
-  const { batches, disagreements, ...summary } = report;
+  const { batches: _batches, disagreements, ...summary } = report;
   console.log(JSON.stringify(summary));
   if (disagreements.length) {
     console.error(disagreements.slice(0, 6));

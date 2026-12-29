@@ -20,7 +20,9 @@ async function observe(t, source) {
 }
 
 test('the preload records callback, promise, stream and missing reads from ESM', async (t) => {
-  const { job, result } = await observe(t, `
+  const { job, result } = await observe(
+    t,
+    `
     import { test } from 'node:test';
     import { writeFileSync, createReadStream, exists, readFile } from 'node:fs';
     import { readFile as read } from 'node:fs/promises';
@@ -32,7 +34,8 @@ test('the preload records callback, promise, stream and missing reads from ESM',
       for await (const chunk of createReadStream('c')) {}
       await promisify(exists)('missing');
     });
-  `);
+  `
+  );
   for (const file of ['a', 'b', 'c', 'missing'])
     assert(result.observed.includes(path.join(job.root, file)), 'missing observation ' + file);
   Object.assign(job, {
@@ -48,17 +51,52 @@ test('the preload records callback, promise, stream and missing reads from ESM',
 
 for (const [name, operation] of [
   ['subprocess API', "process.getBuiltinModule('child_process');"],
-  ['worker', `const { Worker } = await import('node:worker_threads');
+  [
+    'worker',
+    `const { Worker } = await import('node:worker_threads');
     const worker = new Worker('0', { eval: true });
-    await new Promise(resolve => worker.once('exit', resolve));`],
+    await new Promise(resolve => worker.once('exit', resolve));`,
+  ],
   ['incomplete report', "process.removeAllListeners('exit');"],
 ]) {
   test(name + ' prevents reuse of a tracked success', async (t) => {
-    const { result } = await observe(t, `
+    const { result } = await observe(
+      t,
+      `
       import { test } from 'node:test';
       test('sample', async () => { ${operation} });
-    `);
+    `
+    );
     assert.equal(result.tests, 1);
     assert.equal(result.observed, null);
   });
 }
+
+test('a Node wrapper loading the native Oxlint binding cannot supply a reusable read set', async (t) => {
+  // Use the platform binding npm installed for this host. CommonJS can load
+  // a .node addon without calling the module load hook for its URL.
+  const manifest = require.resolve('oxlint/package.json');
+  const bindings = Object.keys(require(manifest).optionalDependencies);
+  const binding = bindings.find((id) => {
+    if (!id.startsWith('@oxlint/binding-')) return false;
+    try {
+      return require.resolve(id, { paths: [path.dirname(manifest)] }).endsWith('.node');
+    } catch {
+      return false;
+    }
+  });
+  assert(binding, 'expected the platform-specific Oxlint addon');
+  const { result } = await observe(
+    t,
+    `
+    import { test } from 'node:test';
+    import { createRequire } from 'node:module';
+    test('native addon', () => {
+      const require = createRequire(${JSON.stringify(manifest)});
+      require(${JSON.stringify(binding)});
+    });
+  `
+  );
+  assert.equal(result.tests, 1);
+  assert.equal(result.observed, null);
+});

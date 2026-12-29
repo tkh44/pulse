@@ -49,7 +49,7 @@ function monitor({ port, replay }) {
     // Keep them out of the foreground timeline and omit absolute paths.
     if (e.event.startsWith('shadow-')) {
       if (!current || current.archived !== archived) return;
-      const { lastMismatch, ...stats } = e.shadow;
+      const { lastMismatch: _lastMismatch, ...stats } = e.shadow;
       current.shadow = stats;
       if (e.event === 'shadow-reset') delete current.lastCheck;
       if (e.event === 'shadow-end' && e.outcome !== 'deferred') {

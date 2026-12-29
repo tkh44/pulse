@@ -109,6 +109,9 @@ function track(destination) {
   function checkBuiltin(id) {
     if (typeof id === 'string' && /^(?:node:)?(?:sqlite|wasi|child_process)$/.test(id)) unknown();
   }
+  // CommonJS can pass a native addon straight to dlopen without calling
+  // the load hook. Files opened inside the addon bypass JavaScript fs.
+  process.dlopen = wrap(process.dlopen, unknown);
   // getBuiltinModule bypasses module loader hooks.
   if (process.getBuiltinModule) {
     process.getBuiltinModule = wrap(process.getBuiltinModule, checkBuiltin);

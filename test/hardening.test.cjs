@@ -953,7 +953,11 @@ test('Monorepo: colon task names (bundle:api) work, traversal rejected, and D7 d
       roots: [root],
       modulesFrom: root,
       tasks: {
-        '../evil': { kind: 'bundle', entry: 'packages/api/src/entry.ts', inputs: ['packages/api/src'] },
+        '../evil': {
+          kind: 'bundle',
+          entry: 'packages/api/src/entry.ts',
+          inputs: ['packages/api/src'],
+        },
       },
     })
   );

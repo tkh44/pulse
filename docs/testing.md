@@ -12,10 +12,12 @@ npm run check
 npm run soak -- --json local/soak.json
 ```
 
-- `npm run check` runs Blood checks, lint, uncached tests, a release build, the Node integration tests, the two-checkout demo and the short differential test.
+- `npm run format` writes JavaScript and TypeScript with Oxfmt. `npm run format:check` verifies formatting. `npm run lint` runs Oxlint and treats warnings as failures. The tools ignore the disposable worktrees under `local/`.
+- `npm run test:unit` runs Vitest in [test/unit](../test/unit) without a Blood build. `npm run test:node` runs the Node integration suite against the local binary. `npm test` runs both.
+- `npm run check` verifies formatting, runs Oxlint and the Blood compiler, linter and uncached tests, builds a release binary, runs both JavaScript suites, then runs the two-checkout demo and short differential test.
 - `npm run stress` tests the existing binary with six clients over 12 rounds. Pass `-- --seed 42 --clients 8 --rounds 50 --json local/run.json` to change the workload and save a report.
 - `npm run soak` launches 24 clients per round for 64 rounds. The daemon accepts up to six per batch and the harness gives it eight execution slots. This tests queuing across batches.
-- GitHub Actions runs the [graph tests](../test/invalidation.test.cjs) on Node 26, including 96 comparisons against independently rebuilt graphs. It also checks [runtime read observation](../test/read-tracker.test.cjs) in native test processes. The full local checks require Blood.
+- GitHub Actions checks formatting, lint and Vitest, then runs the [graph tests](../test/invalidation.test.cjs) on Node 26, including 96 comparisons against independently rebuilt graphs. It also checks [runtime read observation](../test/read-tracker.test.cjs) in native test processes. The full local checks require Blood.
 
 ### Fault injection
 

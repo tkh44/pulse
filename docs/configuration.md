@@ -28,6 +28,8 @@ For discovered Node tests that import third-party packages or use unreviewed ind
 
 The preload observes common public Node filesystem APIs and module loads. Missing paths, reads outside the snapshot and immutable installation, incomplete reports, and detected workers or child process modules prevent sharing. The trace records the number of extra inputs in `runtimeInputs` and flags unverifiable runs with `unsafeReads`. A reviewed override can supply the inputs of that module's indirect loader. Reachable explicit package imports still trigger observation.
 
+A Node wrapper can launch a subprocess or load a compiled addon in the current process. Both can read files without calling Node’s filesystem APIs. During observation Pulse treats `process.dlopen` as an incomplete read set, including when CommonJS loads a `.node` binding directly. A tracked test can pass while remaining ineligible for reuse.
+
 This is a content check for trusted, deterministic tests. It does not sandbox Node or cover every native call, path lookup, metadata change or read made by another process. Tests that only import built-ins and ordinary local files still rely on the declared scope and graph. Leave reuse off for tests that depend on untracked state.
 
 The graph cannot infer all custom loaders, aliases, dynamically constructed paths, network calls or environmental inputs. Transient changes reversed between snapshots can escape detection. Use `--fresh` for state-sensitive validation. Only share results between trusted checkouts with matching immutable dependencies.

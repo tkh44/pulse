@@ -2,15 +2,25 @@
   "name": "pulse-worktrees",
   "private": true,
   "scripts": {
-    "test": "node --test test/*.test.cjs",
+    "format": "oxfmt --write \"**/*.{js,jsx,cjs,mjs,ts,tsx,cts,mts}\"",
+    "format:check": "oxfmt --check \"**/*.{js,jsx,cjs,mjs,ts,tsx,cts,mts}\"",
+    "lint": "oxlint --deny-warnings .",
+    "test:unit": "vitest run --root test/unit",
+    "test:node": "node --test test/*.test.cjs",
+    "test": "npm run test:unit && npm run test:node",
     "demo": "node examples/demo.cjs",
     "stress": "node bench/stress.cjs",
     "soak": "node bench/stress.cjs --clients 24 --rounds 64",
-    "check": "blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test && blood build --release pulse.main -o ./pulse && npm test && npm run demo && npm run stress"
+    "check": "npm run format:check && npm run lint && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test && blood build --release pulse.main -o ./pulse && npm test && npm run demo && npm run stress"
   },
   "dependencies": {
     "typescript": "6.0.3"
   },
   "license": "MIT",
-  "description": "Share deterministic Node.js test and build results across local Git worktrees."
+  "description": "Share deterministic Node.js test and build results across local Git worktrees.",
+  "devDependencies": {
+    "oxfmt": "0.85.0",
+    "oxlint": "1.100.0",
+    "vitest": "5.1.2"
+  }
 }
